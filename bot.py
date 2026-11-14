@@ -4,6 +4,7 @@ import re
 import aiohttp
 import zipfile
 import io
+import asyncio
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -57,7 +58,6 @@ async def upload_to_pastefy(content: str, filename: str = "file.lua") -> str:
             return f"https://pastefy.app/{paste_id}"
 
 
-# --- ПРОСМОТРЩИК ZIP АРХИВОВ ---
 class ZipSelect(discord.ui.Select):
     def __init__(self, files_data):
         self.files_data = files_data
@@ -69,7 +69,6 @@ class ZipSelect(discord.ui.Select):
     async def callback(self, interaction: discord.Interaction):
         chosen_file = self.values[0]
         content_bytes = self.files_data[chosen_file]
-        
         try:
             text_content = content_bytes.decode('utf-8')
             if len(text_content) > 1900:
@@ -80,7 +79,7 @@ class ZipSelect(discord.ui.Select):
             else:
                 await interaction.response.send_message(f"📄 **Содержимое {chosen_file}:**\n```\n{text_content}\n```")
         except UnicodeDecodeError:
-            await interaction.response.send_message(f"❌ Файл `{chosen_file}` — бинарный (картинка/аудио), не могу показать текст.")
+            await interaction.response.send_message(f"❌ Файл `{chosen_file}` — бинарный, не могу показать текст.")
 
 class ZipView(discord.ui.View):
     def __init__(self, files_data):
@@ -97,27 +96,22 @@ class ZipFileView(discord.ui.View):
     async def open_zip(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer()
         files_data = {}
-        
         try:
             with zipfile.ZipFile(io.BytesIO(self.content_bytes)) as z:
                 for file_info in z.infolist():
                     if not file_info.is_dir():
                         files_data[file_info.filename] = z.read(file_info.filename)
-            
             if not files_data:
                 await interaction.followup.send("❌ Архив пуст.")
                 return
-
             view = ZipView(files_data)
             await interaction.followup.send(f"📦 **Файлы в архиве `{self.filename}`:**\nВыбери файл из списка ниже:", view=view)
-            
         except zipfile.BadZipFile:
             await interaction.followup.send("❌ Это не ZIP архив или он поврежден.")
         except Exception as e:
             await interaction.followup.send(f"❌ Ошибка при чтении ZIP: `{e}`")
 
 
-# --- ОБЫЧНЫЕ VIEW ---
 class FileView(discord.ui.View):
     def __init__(self, content: str, filename: str):
         super().__init__(timeout=None)
@@ -224,8 +218,6 @@ async def on_message(message):
 
     if target.attachments:
         attachment = target.attachments[0]
-        
-        # Работаем только с ZIP
         if attachment.filename.lower().endswith('.zip'):
             try:
                 async with aiohttp.ClientSession() as session:
@@ -233,13 +225,11 @@ async def on_message(message):
                         if resp.status != 200: return
                         raw_bytes = await resp.read()
             except Exception: return
-            
             view = ZipFileView(raw_bytes, attachment.filename)
             embed = discord.Embed(title="📦 ZIP Архив", description="Нажми на кнопку, чтобы просмотреть файлы.")
             await message.reply(f"Обнаружен архив `{attachment.filename}`!", view=view, embed=embed)
             return
 
-        # Обычный текстовый файл
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.get(attachment.url) as resp:
@@ -258,7 +248,6 @@ async def on_message(message):
     match = URL_PATTERN.search(content)
     if match:
         link = match.group(0)
-        
         if link.lower().endswith('.zip'):
             await message.reply("⏳ Скачиваю архив по ссылке...")
             try:
@@ -268,7 +257,6 @@ async def on_message(message):
                             await message.reply(f"❌ Не удалось скачать (HTTP {resp.status})")
                             return
                         raw_bytes = await resp.read()
-                
                 filename = link.split("/")[-1].split("?")[0]
                 view = ZipFileView(raw_bytes, filename)
                 embed = discord.Embed(title="📦 ZIP Архив по ссылке", description="Нажми на кнопку, чтобы просмотреть файлы.")
@@ -282,4 +270,28 @@ async def on_message(message):
         await message.reply("Что сделать с этой ссылкой?", view=view, embed=embed)
 
 
-client.run(os.environ["DISCORD_BOT_TOKEN"], reconnect=True)
+# ==========================================
+# НОВЫЙ БЛОК ЗАПУСКА С ЗАЩИТОЙ ОТ 429
+# ==========================================
+async def main():
+    while True:
+        try:
+            await client.start(os.environ["DISCORD_BOT_TOKEN"])
+        except discord.HTTPException as e:
+            if e.status == 429:
+                # Если Discord просит подождать, он говорит сколько именно (retry_after)
+                retry_after = getattr(e, 'retry_after', 60)
+                print(f"⚠️ Discord ограничил запросы (429). Ждем {retry_after} секунд...")
+                await asyncio.sleep(retry_after)
+            else:
+                print(f"⚠️ Ошибка HTTP: {e}")
+                await asyncio.sleep(10)
+        except Exception as e:
+            print(f"⚠️ Неизвестная ошибка: {e}")
+            await asyncio.sleep(10)
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
