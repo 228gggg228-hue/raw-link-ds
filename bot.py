@@ -19,20 +19,53 @@ URL_PATTERN = re.compile(r'https?://[^\s<>"]+')
 
 
 def to_raw(link: str) -> str:
-    if "raw.githubusercontent.com" in link: return link
-    if "github.com" in link and "/blob/" in link:
-        return link.replace("github.com", "raw.githubusercontent.com").replace("/blob/", "/")
-    if "pastefy.app" in link and "/raw" not in link: return link.rstrip("/") + "/raw"
-    if "pastebin.com" in link and "/raw/" not in link:
-        return f"https://pastebin.com/raw/{link.rstrip('/').split('/')[-1]}"
+    clean = link.split("?")[0].split("#")[0].rstrip("/")
+
+    if re.match(r"https?://(raw|gist)\.githubusercontent\.com/", clean):
+        return clean
+
+    m = re.match(r"https?://gist\.github\.com/([^/]+)/([0-9a-fA-F]+)(/raw.*)?$", clean)
+    if m:
+        user, gist_id, tail = m.groups()
+        return f"https://gist.githubusercontent.com/{user}/{gist_id}{tail or '/raw'}"
+
+    m = re.match(r"https?://github\.com/([^/]+)/([^/]+)/(?:blob|raw)/(.+)$", clean)
+    if m:
+        user, repo, path = m.groups()
+        return f"https://raw.githubusercontent.com/{user}/{repo}/{path}"
+
+    m = re.match(r"https?://pastefy\.app/([^/]+)(/raw)?$", clean)
+    if m:
+        return f"https://pastefy.app/{m.group(1)}/raw"
+
+    m = re.match(r"https?://pastebin\.com/(?:raw/)?([A-Za-z0-9]+)$", clean)
+    if m:
+        return f"https://pastebin.com/raw/{m.group(1)}"
+
     return link
 
 
 def to_normal(link: str) -> str:
-    if "raw.githubusercontent.com" in link:
-        parts = link.replace("https://raw.githubusercontent.com/", "").split("/")
-        if len(parts) >= 4: return f"https://github.com/{parts[0]}/{parts[1]}/blob/{parts[2]}/{'/'.join(parts[3:])}"
-    if "pastefy.app" in link and link.endswith("/raw"): return link[:-4]
+    clean = link.split("?")[0].split("#")[0].rstrip("/")
+
+    m = re.match(r"https?://gist\.(?:githubusercontent|github)\.com/([^/]+)/([0-9a-fA-F]+)(/.*)?$", clean)
+    if m:
+        return f"https://gist.github.com/{m.group(1)}/{m.group(2)}"
+
+    m = re.match(r"https?://raw\.githubusercontent\.com/([^/]+)/([^/]+)/(.+)$", clean)
+    if m:
+        user, repo, path = m.groups()
+        path = re.sub(r"^refs/(heads|tags)/", "", path)
+        return f"https://github.com/{user}/{repo}/blob/{path}"
+
+    m = re.match(r"https?://pastefy\.app/([^/]+)/raw$", clean)
+    if m:
+        return f"https://pastefy.app/{m.group(1)}"
+
+    m = re.match(r"https?://pastebin\.com/raw/([A-Za-z0-9]+)$", clean)
+    if m:
+        return f"https://pastebin.com/{m.group(1)}"
+
     return link
 
 
