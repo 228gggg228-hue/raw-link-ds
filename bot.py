@@ -91,6 +91,13 @@ async def upload_to_pastefy(content: str, filename: str = "file.lua") -> str:
             return f"https://pastefy.app/{paste_id}"
 
 
+HACKER_CAT = "<a:hacker_cat:1577302484395761694>"
+GHOST = "<a:ghost:1577301026019483679>"
+PUMPKIN_CAT = "<a:pumpkin_cat:1577302480990249040>"
+DETECTIVE = "<:detective:1577302486790836295>"
+HONEY_BEAR = "<a:honey_bear:1577309111140356126>"
+
+
 class ZipSelect(discord.ui.Select):
     def __init__(self, files_data):
         self.files_data = files_data
@@ -125,7 +132,7 @@ class ZipFileView(discord.ui.View):
         self.content_bytes = content_bytes
         self.filename = filename
 
-    @discord.ui.button(label="📦 Открыть ZIP", style=discord.ButtonStyle.primary)
+    @discord.ui.button(label="ZIP", emoji=HONEY_BEAR, style=discord.ButtonStyle.primary)
     async def open_zip(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer()
         files_data = {}
@@ -151,7 +158,7 @@ class FileView(discord.ui.View):
         self.content = content
         self.filename = filename
 
-    @discord.ui.button(label="Сохранить в .txt", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label=".txt", emoji=GHOST, style=discord.ButtonStyle.secondary, row=0)
     async def save_txt(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer()
         base = (self.filename or "file").rsplit(".", 1)[0]
@@ -159,7 +166,7 @@ class FileView(discord.ui.View):
         with open(txt_name, "w", encoding="utf-8") as f: f.write(self.content)
         await interaction.followup.send(file=discord.File(txt_name))
 
-    @discord.ui.button(label="Сохранить в .lua", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label=".lua", emoji=GHOST, style=discord.ButtonStyle.secondary, row=0)
     async def save_lua(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer()
         base = (self.filename or "file").rsplit(".", 1)[0]
@@ -167,7 +174,7 @@ class FileView(discord.ui.View):
         with open(lua_name, "w", encoding="utf-8") as f: f.write(self.content)
         await interaction.followup.send(file=discord.File(lua_name))
 
-    @discord.ui.button(label="Pastefy", style=discord.ButtonStyle.primary)
+    @discord.ui.button(label="Pastefy", emoji=PUMPKIN_CAT, style=discord.ButtonStyle.primary, row=1)
     async def make_pastefy(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer()
         try:
@@ -177,12 +184,6 @@ class FileView(discord.ui.View):
             await interaction.followup.send(paste_link, view=view, embed=embed)
         except Exception as e:
             await interaction.followup.send(f"❌ Ошибка Pastefy: `{e}`")
-
-
-HACKER_CAT = "<a:hacker_cat:1577302484395761694>"
-GHOST = "<a:ghost:1577301026019483679>"
-PUMPKIN_CAT = "<a:pumpkin_cat:1577302480990249040>"
-DETECTIVE = "<:detective:1577302486790836295>"
 
 
 class LinkView(discord.ui.View):
