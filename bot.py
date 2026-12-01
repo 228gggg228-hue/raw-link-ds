@@ -179,20 +179,26 @@ class FileView(discord.ui.View):
             await interaction.followup.send(f"❌ Ошибка Pastefy: `{e}`")
 
 
+HACKER_CAT = "<a:hacker_cat:1577302484395761694>"
+GHOST = "<a:ghost:1577301026019483679>"
+PUMPKIN_CAT = "<a:pumpkin_cat:1577302480990249040>"
+DETECTIVE = "<:detective:1577302486790836295>"
+
+
 class LinkView(discord.ui.View):
     def __init__(self, link: str):
         super().__init__(timeout=None)
         self.link = link
 
-    @discord.ui.button(label="Сделать raw", style=discord.ButtonStyle.primary)
+    @discord.ui.button(label="RAW", emoji=HACKER_CAT, style=discord.ButtonStyle.primary, row=0)
     async def make_raw(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.send_message(to_raw(self.link))
 
-    @discord.ui.button(label="Сделать без raw", style=discord.ButtonStyle.success)
+    @discord.ui.button(label="R̶A̶W̶", emoji=HACKER_CAT, style=discord.ButtonStyle.success, row=0)
     async def make_normal(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.send_message(to_normal(self.link))
 
-    @discord.ui.button(label="Отправить файл", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label=".txt", emoji=GHOST, style=discord.ButtonStyle.secondary, row=1)
     async def send_file(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer()
         try:
@@ -204,7 +210,7 @@ class LinkView(discord.ui.View):
         except Exception as e:
             await interaction.followup.send(f"❌ Ошибка при скачивании: `{e}`")
 
-    @discord.ui.button(label="В .lua", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label=".txt.lua", emoji=GHOST, style=discord.ButtonStyle.secondary, row=1)
     async def send_lua(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer()
         try:
@@ -216,11 +222,7 @@ class LinkView(discord.ui.View):
         except Exception as e:
             await interaction.followup.send(f"❌ Ошибка при скачивании: `{e}`")
 
-    @discord.ui.button(label="loadstring", style=discord.ButtonStyle.danger)
-    async def make_loadstring(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_message(wrap_loadstring(self.link))
-
-    @discord.ui.button(label="Pastefy", style=discord.ButtonStyle.primary, row=1)
+    @discord.ui.button(label="Pastefy", emoji=PUMPKIN_CAT, style=discord.ButtonStyle.primary, row=2)
     async def make_pastefy(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer()
         try:
@@ -230,6 +232,10 @@ class LinkView(discord.ui.View):
             await interaction.followup.send(paste_link)
         except Exception as e:
             await interaction.followup.send(f"❌ Ошибка Pastefy: `{e}`")
+
+    @discord.ui.button(label="loadstring", emoji=DETECTIVE, style=discord.ButtonStyle.danger, row=2)
+    async def make_loadstring(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_message(wrap_loadstring(self.link))
 
 
 @client.event
