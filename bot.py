@@ -42,6 +42,10 @@ def to_raw(link: str) -> str:
     if m:
         return f"https://pastebin.com/raw/{m.group(1)}"
 
+    m = re.match(r"https?://doitenroi\.win/paste/([A-Za-z0-9]+)(/raw)?$", clean)
+    if m:
+        return f"https://doitenroi.win/paste/{m.group(1)}/raw"
+
     return link
 
 
@@ -65,6 +69,10 @@ def to_normal(link: str) -> str:
     m = re.match(r"https?://pastebin\.com/raw/([A-Za-z0-9]+)$", clean)
     if m:
         return f"https://pastebin.com/{m.group(1)}"
+
+    m = re.match(r"https?://doitenroi\.win/paste/([A-Za-z0-9]+)/raw$", clean)
+    if m:
+        return f"https://doitenroi.win/paste/{m.group(1)}"
 
     return link
 
