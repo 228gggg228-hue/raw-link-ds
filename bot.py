@@ -15,6 +15,7 @@ MY_CHANNEL_ID = 1558758327377338460
 GIF_URL = "https://i.imgur.com/iZuWJ2h.gif"
 FILE_GIF_URL = "https://i.imgur.com/O7diHFX.gif"
 PASTEFY_GIF_URL = "https://i.imgur.com/IzDu2Os.gif"
+DELETE_EMOJI = "🗑️"  # реакция, по нажатию на которую сообщение удаляется
 URL_PATTERN = re.compile(r'https?://[^\s<>"]+')
 
 
@@ -295,10 +296,42 @@ async def on_ready():
     print(f'Бот {client.user} запущен и готов к работе!')
 
 
+async def add_delete_reaction(message):
+    try:
+        await message.add_reaction(DELETE_EMOJI)
+    except Exception:
+        pass
+
+
+@client.event
+async def on_raw_reaction_add(payload):
+    if payload.channel_id != MY_CHANNEL_ID: return
+    if payload.user_id == client.user.id: return
+    if str(payload.emoji) != DELETE_EMOJI: return
+
+    channel = client.get_channel(payload.channel_id) or await client.fetch_channel(payload.channel_id)
+    partial = channel.get_partial_message(payload.message_id)
+    member = payload.member
+
+    # удалять могут только те, у кого есть право «Управлять сообщениями»
+    if member is None or not member.guild_permissions.manage_messages:
+        try: await partial.remove_reaction(payload.emoji, discord.Object(id=payload.user_id))
+        except Exception: pass
+        return
+
+    try:
+        await partial.delete()
+    except discord.NotFound:
+        pass
+    except Exception as e:
+        print(f"⚠️ Не удалось удалить сообщение: {e}")
+
+
 @client.event
 async def on_message(message):
-    if message.author == client.user: return
     if message.channel.id != MY_CHANNEL_ID: return
+    asyncio.create_task(add_delete_reaction(message))
+    if message.author == client.user: return
 
     if message.content.strip().lower() in ("!clear", "!очистить"):
         if message.guild is None: return
