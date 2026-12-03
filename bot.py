@@ -247,6 +247,49 @@ class LinkView(discord.ui.View):
         await interaction.response.send_message(wrap_loadstring(self.link))
 
 
+class ClearConfirmView(discord.ui.View):
+    def __init__(self, author_id: int):
+        super().__init__(timeout=30)
+        self.author_id = author_id
+        self.message = None
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("Эта кнопка не для тебя.", ephemeral=True)
+            return False
+        return True
+
+    async def on_timeout(self):
+        if self.message:
+            try: await self.message.delete()
+            except Exception: pass
+
+    @discord.ui.button(label="Да, очистить", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+        await interaction.response.edit_message(content="🧹 Очищаю чат, это может занять время...", view=None)
+        msg = interaction.message
+        try:
+            deleted = await interaction.channel.purge(
+                limit=None,
+                check=lambda m: not m.pinned and m.id != msg.id,
+            )
+            await msg.edit(content=f"✅ Удалено сообщений: {len(deleted)}")
+        except Exception as e:
+            await msg.edit(content=f"❌ Не удалось очистить: `{e}`")
+        await asyncio.sleep(5)
+        try: await msg.delete()
+        except Exception: pass
+
+    @discord.ui.button(label="Отмена", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+        await interaction.response.edit_message(content="Отменено.", view=None)
+        await asyncio.sleep(3)
+        try: await interaction.message.delete()
+        except Exception: pass
+
+
 @client.event
 async def on_ready():
     print(f'Бот {client.user} запущен и готов к работе!')
@@ -256,6 +299,22 @@ async def on_ready():
 async def on_message(message):
     if message.author == client.user: return
     if message.channel.id != MY_CHANNEL_ID: return
+
+    if message.content.strip().lower() in ("!clear", "!очистить"):
+        if message.guild is None: return
+        if not message.author.guild_permissions.manage_messages:
+            await message.reply("❌ Эта команда только для тех, у кого есть право «Управлять сообщениями».")
+            return
+        my_perms = message.channel.permissions_for(message.guild.me)
+        if not (my_perms.manage_messages and my_perms.read_message_history):
+            await message.reply("❌ Боту нужны права «Управлять сообщениями» и «Читать историю сообщений» в этом канале.")
+            return
+        view = ClearConfirmView(message.author.id)
+        view.message = await message.reply(
+            "⚠️ Удалить **все** сообщения в этом канале? Закреплённые останутся. Это нельзя отменить.",
+            view=view,
+        )
+        return
 
     target = message
     if message.reference is not None:
