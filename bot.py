@@ -348,6 +348,12 @@ async def on_ready():
     print(f'Бот {client.user} запущен и готов к работе!')
 
 
+def is_fav_channel(channel) -> bool:
+    if FAV_CHANNEL_ID:
+        return channel.id == FAV_CHANNEL_ID
+    return isinstance(channel, discord.TextChannel) and "избран" in channel.name.lower()
+
+
 async def add_delete_reaction(message):
     try:
         await message.add_reaction(DELETE_EMOJI)
@@ -357,11 +363,14 @@ async def add_delete_reaction(message):
 
 @client.event
 async def on_raw_reaction_add(payload):
-    if payload.channel_id != MY_CHANNEL_ID: return
     if payload.user_id == client.user.id: return
     if str(payload.emoji) != DELETE_EMOJI: return
 
-    channel = client.get_channel(payload.channel_id) or await client.fetch_channel(payload.channel_id)
+    channel = client.get_channel(payload.channel_id)
+    if channel is None:
+        if payload.channel_id != MY_CHANNEL_ID: return
+        channel = await client.fetch_channel(payload.channel_id)
+    if payload.channel_id != MY_CHANNEL_ID and not is_fav_channel(channel): return
     partial = channel.get_partial_message(payload.message_id)
     member = payload.member
 
@@ -381,8 +390,10 @@ async def on_raw_reaction_add(payload):
 
 @client.event
 async def on_message(message):
-    if message.channel.id != MY_CHANNEL_ID: return
+    in_fav = is_fav_channel(message.channel)
+    if message.channel.id != MY_CHANNEL_ID and not in_fav: return
     asyncio.create_task(add_delete_reaction(message))
+    if in_fav: return  # в избранных только реакция, команды и кнопки не работают
     if message.author == client.user: return
 
     if message.content.strip().lower() in ("!clear", "!очистить"):
