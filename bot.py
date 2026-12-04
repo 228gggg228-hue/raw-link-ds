@@ -16,6 +16,7 @@ GIF_URL = "https://i.imgur.com/iZuWJ2h.gif"
 FILE_GIF_URL = "https://i.imgur.com/O7diHFX.gif"
 PASTEFY_GIF_URL = "https://i.imgur.com/IzDu2Os.gif"
 DELETE_EMOJI = "🗑️"  # реакция, по нажатию на которую сообщение удаляется
+FAV_CHANNEL_ID = 0  # можно оставить 0: бот найдёт канал, в названии которого есть «избран»
 URL_PATTERN = re.compile(r'https?://[^\s<>"]+')
 
 
@@ -107,6 +108,32 @@ DETECTIVE = "<:detective:1577302486790836295>"
 HONEY_BEAR = "<a:honey_bear:1577309111140356126>"
 
 
+def find_fav_channel(guild):
+    if FAV_CHANNEL_ID:
+        return client.get_channel(FAV_CHANNEL_ID)
+    if guild is None: return None
+    for ch in guild.text_channels:
+        if "избран" in ch.name.lower():
+            return ch
+    return None
+
+
+async def save_favorite(interaction: discord.Interaction, text: str, data: bytes = None, filename: str = None):
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    channel = find_fav_channel(interaction.guild)
+    if channel is None:
+        await interaction.followup.send("❌ Не нашёл канал «избранные». Проверь название и права бота.", ephemeral=True)
+        return
+    try:
+        kwargs = {}
+        if data:
+            kwargs["file"] = discord.File(io.BytesIO(data), filename=filename or "file.txt")
+        await channel.send(text, allowed_mentions=discord.AllowedMentions.none(), **kwargs)
+        await interaction.followup.send(f"⭐ Сохранено в {channel.mention}", ephemeral=True)
+    except Exception as e:
+        await interaction.followup.send(f"❌ Не удалось сохранить: `{e}`", ephemeral=True)
+
+
 class ZipSelect(discord.ui.Select):
     def __init__(self, files_data):
         self.files_data = files_data
@@ -161,6 +188,11 @@ class ZipFileView(discord.ui.View):
             await interaction.followup.send(f"❌ Ошибка при чтении ZIP: `{e}`")
 
 
+    @discord.ui.button(label="В избранное", emoji="⭐", style=discord.ButtonStyle.secondary)
+    async def favorite(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await save_favorite(interaction, f"⭐ Архив `{self.filename}`", self.content_bytes, self.filename)
+
+
 class FileView(discord.ui.View):
     def __init__(self, content: str, filename: str):
         super().__init__(timeout=None)
@@ -193,6 +225,12 @@ class FileView(discord.ui.View):
             await interaction.followup.send(paste_link, view=view, embed=embed)
         except Exception as e:
             await interaction.followup.send(f"❌ Ошибка Pastefy: `{e}`")
+
+
+    @discord.ui.button(label="В избранное", emoji="⭐", style=discord.ButtonStyle.secondary, row=2)
+    async def favorite(self, interaction: discord.Interaction, button: discord.ui.Button):
+        name = self.filename or "file.txt"
+        await save_favorite(interaction, f"⭐ Файл `{name}`", self.content.encode("utf-8"), name)
 
 
 class LinkView(discord.ui.View):
@@ -246,6 +284,20 @@ class LinkView(discord.ui.View):
     @discord.ui.button(label="loadstring", emoji=DETECTIVE, style=discord.ButtonStyle.danger, row=2)
     async def make_loadstring(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.send_message(wrap_loadstring(self.link))
+
+
+    @discord.ui.button(label="В избранное", emoji="⭐", style=discord.ButtonStyle.secondary, row=3)
+    async def favorite(self, interaction: discord.Interaction, button: discord.ui.Button):
+        data, filename, note = None, None, ""
+        try:  # Discord ждёт ответ на кнопку 3 секунды, поэтому на скачивание даём 2
+            raw_link = to_raw(self.link)
+            content = await asyncio.wait_for(fetch_content(raw_link), timeout=2)
+            data = content.encode("utf-8")
+            filename = raw_link.split("?")[0].rstrip("/").split("/")[-1] or "file.txt"
+            if "." not in filename: filename += ".txt"
+        except Exception:
+            note = "\n(копию файла сделать не удалось, сохранена только ссылка)"
+        await save_favorite(interaction, f"⭐ {self.link}{note}", data, filename)
 
 
 class ClearConfirmView(discord.ui.View):
