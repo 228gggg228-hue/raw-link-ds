@@ -118,8 +118,9 @@ def find_fav_channel(guild):
     return None
 
 
-async def save_favorite(interaction: discord.Interaction, text: str, data: bytes = None, filename: str = None):
-    await interaction.response.defer(ephemeral=True, thinking=True)
+async def save_favorite(interaction: discord.Interaction, text, data: bytes = None, filename: str = None, defer: bool = True):
+    if defer:
+        await interaction.response.defer(ephemeral=True, thinking=True)
     channel = find_fav_channel(interaction.guild)
     if channel is None:
         await interaction.followup.send("❌ Не нашёл канал «избранные». Проверь название и права бота.", ephemeral=True)
@@ -128,7 +129,7 @@ async def save_favorite(interaction: discord.Interaction, text: str, data: bytes
         kwargs = {}
         if data:
             kwargs["file"] = discord.File(io.BytesIO(data), filename=filename or "file.txt")
-        await channel.send(text, allowed_mentions=discord.AllowedMentions.none(), **kwargs)
+        await channel.send(content=text or None, allowed_mentions=discord.AllowedMentions.none(), **kwargs)
         await interaction.followup.send(f"⭐ Сохранено в {channel.mention}", ephemeral=True)
     except Exception as e:
         await interaction.followup.send(f"❌ Не удалось сохранить: `{e}`", ephemeral=True)
@@ -230,7 +231,7 @@ class FileView(discord.ui.View):
     @discord.ui.button(label="В избранное", emoji="⭐", style=discord.ButtonStyle.secondary, row=2)
     async def favorite(self, interaction: discord.Interaction, button: discord.ui.Button):
         name = self.filename or "file.txt"
-        await save_favorite(interaction, f"⭐ Файл `{name}`", self.content.encode("utf-8"), name)
+        await save_favorite(interaction, None, self.content.encode("utf-8"), name)
 
 
 class LinkView(discord.ui.View):
@@ -288,16 +289,21 @@ class LinkView(discord.ui.View):
 
     @discord.ui.button(label="В избранное", emoji="⭐", style=discord.ButtonStyle.secondary, row=3)
     async def favorite(self, interaction: discord.Interaction, button: discord.ui.Button):
-        data, filename, note = None, None, ""
-        try:  # Discord ждёт ответ на кнопку 3 секунды, поэтому на скачивание даём 2
-            raw_link = to_raw(self.link)
-            content = await asyncio.wait_for(fetch_content(raw_link), timeout=2)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        raw_link = to_raw(self.link)
+        normal_link = to_normal(self.link)
+        text = f"**Без raw:** <{normal_link}>\n**Raw:** <{raw_link}>"
+        data, filename = None, None
+        try:
+            content = await asyncio.wait_for(fetch_content(raw_link), timeout=25)
             data = content.encode("utf-8")
-            filename = raw_link.split("?")[0].rstrip("/").split("/")[-1] or "file.txt"
-            if "." not in filename: filename += ".txt"
-        except Exception:
-            note = "\n(копию файла сделать не удалось, сохранена только ссылка)"
-        await save_favorite(interaction, f"⭐ {self.link}{note}", data, filename)
+            parts = raw_link.split("?")[0].rstrip("/").split("/")
+            base = parts[-2] if parts[-1] == "raw" and len(parts) > 3 else parts[-1]
+            base = base or "file"
+            filename = base.rsplit(".", 1)[0] + ".txt"
+        except Exception as e:
+            text += f"\n(файл .txt сделать не удалось: `{e}`)"
+        await save_favorite(interaction, text, data, filename, defer=False)
 
 
 class ClearConfirmView(discord.ui.View):
