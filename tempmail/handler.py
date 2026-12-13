@@ -12,6 +12,7 @@ import re
 import secrets
 import string
 import time
+from datetime import datetime, timedelta, timezone
 
 import aiohttp
 import discord
@@ -27,12 +28,19 @@ MAIL_CHANNEL_ID = int(os.environ.get("MAIL_CHANNEL_ID", "0") or 0)
 PANEL_PREFIX = "📬 **Временная почта"
 PANEL_TEXT = (
     "📬 **Временная почта**\n"
-    "Нажми кнопку: бот выдаст адрес. Письма и коды придут сюда сами (обычно в течение пары минут).\n"
-    f"-# Работает на {DOMAIN}: https://{DOMAIN}"
+    "Нажми кнопку: бот выдаст адрес. Коды из писем придут сюда сами (обычно в течение пары минут)."
 )
 
+MONTHS = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа",
+          "сентября", "октября", "ноября", "декабря"]
+try:
+    from zoneinfo import ZoneInfo
+    TZ = ZoneInfo(os.environ.get("MAIL_TZ", "Europe/Samara"))
+except Exception:
+    TZ = timezone(timedelta(hours=4))
+
 RE_ADDR = re.compile(r"Почта: `([^`]+)`")
-RE_EXP = re.compile(r"<t:(\d+):F>")
+RE_EXP = re.compile(r"<t:(\d+):[FR]>")
 USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 
@@ -124,12 +132,17 @@ def new_address():
     return "".join(secrets.choice(alphabet) for _ in range(14)) + "@" + DOMAIN
 
 
+def ru_date(ts):
+    dt = datetime.fromtimestamp(ts, TZ)
+    return f"{dt.day} {MONTHS[dt.month - 1]} {dt.year}, {dt:%H:%M}"
+
+
 def box_text(address, expires):
     return (
         f"📧 Почта: `{address}`\n"
-        f"⏳ Слежу до: <t:{expires}:F> (<t:{expires}:R>)\n"
+        f"⏳ Слежу до: {ru_date(expires)} (<t:{expires}:R>)\n"
         "-# Пароль не нужен. Ящик общедоступный: не используй его для важных аккаунтов. "
-        f"Письма хранятся до 7 дней. Работает на {DOMAIN}: https://{DOMAIN}"
+        "Письма хранятся до 7 дней."
     )
 
 
@@ -167,17 +180,21 @@ def message_info(detail):
     return {"sender": str(sender), "subject": detail.get("subject") or "", "text": text}
 
 
-def mail_embed(info):
-    embed = discord.Embed(
-        title=(info["subject"] or "(без темы)")[:250],
-        description=(info["text"][:1800] or "(пустое письмо)"),
-        color=0x5865F2,
-    )
-    embed.add_field(name="От", value=(info["sender"] or "—")[:200], inline=True)
+def mail_text(address, info):
+    """Одно сообщение: почта, а ниже код (или кусок текста, если кода нет)."""
+    lines = [f"📧 Почта: `{address}`"]
     codes = find_codes(info["subject"], info["text"])
     if codes:
-        embed.add_field(name="🔑 Код", value=" · ".join(f"`{c}`" for c in codes), inline=True)
-    return embed
+        label = "Код" if len(codes) == 1 else "Коды"
+        lines.append(f"🔑 {label}: " + ", ".join(f"`{c}`" for c in codes))
+    else:
+        snippet = (info["text"] or "(пустое письмо)")[:500].replace("\n", " ")
+        lines.append(f"📝 Кода не нашёл. Текст письма: {snippet}")
+    meta = " · ".join(x for x in (f"От: {info['sender']}" if info["sender"] else "",
+                                  f"Тема: {info['subject']}" if info["subject"] else "") if x)
+    if meta:
+        lines.append(f"-# {meta[:200]}")
+    return "\n".join(lines)
 
 
 # ---------- наблюдение за ящиками ----------
@@ -196,8 +213,8 @@ async def post_new_mail(address, info, detail):
     ch = _client.get_channel(info["channel_id"]) or await _client.fetch_channel(info["channel_id"])
     ref = discord.MessageReference(message_id=info["message_id"], channel_id=info["channel_id"],
                                    fail_if_not_exists=False)
-    await ch.send(content=f"📬 Новое письмо для `{address}`", embed=mail_embed(message_info(detail)),
-                  reference=ref, allowed_mentions=_no_mentions)
+    await ch.send(content=mail_text(address, message_info(detail)), reference=ref,
+                  suppress_embeds=True, allowed_mentions=_no_mentions)
 
 
 async def poll_once():
@@ -245,7 +262,7 @@ class MailPanelView(discord.ui.View):
                                              suppress_embeds=True, allowed_mentions=_no_mentions)
         _active[address] = {"expires": expires, "channel_id": msg.channel.id, "message_id": msg.id}
         _seen[address] = set()
-        await interaction.followup.send(f"✅ Почта создана: {msg.jump_url}", ephemeral=True)
+        await interaction.followup.send(f"✅ Почта создана: `{address}`", ephemeral=True)
 
 
 class MailBoxView(discord.ui.View):
@@ -265,14 +282,12 @@ class MailBoxView(discord.ui.View):
             if not msgs:
                 await interaction.followup.send("Писем пока нет.", ephemeral=True)
                 return
-            embeds = [mail_embed(message_info(await get_message(address, m["id"]))) for m in msgs[:2]]
+            texts = [mail_text(address, message_info(await get_message(address, m["id"]))) for m in msgs[:2]]
         except Exception as e:
             await interaction.followup.send(f"❌ Не удалось проверить: `{e}`", ephemeral=True)
             return
-        lines = "\n".join(f"• {str(m.get('from') or '')[:60]} — {str(m.get('subject') or '(без темы)')[:80]}"
-                          for m in msgs[:10])
-        await interaction.followup.send(f"Письма для `{address}` (всего {len(msgs)}):\n{lines}",
-                                        embeds=embeds, ephemeral=True)
+        more = f"\n-# Всего писем: {len(msgs)}, показаны последние {len(texts)}." if len(msgs) > len(texts) else ""
+        await interaction.followup.send("\n\n".join(texts) + more, ephemeral=True)
 
     @discord.ui.button(label="Остановить", emoji="🗑️", style=discord.ButtonStyle.danger, custom_id="mail:delete")
     async def delete(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -314,10 +329,24 @@ async def scan_channel(channel):
         if m.author.id != _client.user.id:
             continue
         if m.content.startswith(PANEL_PREFIX):
+            if not has_panel and m.content != PANEL_TEXT:      # обновляем старый текст панели
+                try:
+                    await m.edit(content=PANEL_TEXT, view=MailPanelView())
+                except Exception as e:
+                    print(f"⚠️ tempmail: не удалось обновить панель: {e}")
             has_panel = True
+            continue
         box = parse_box(m.content)
-        if box and box[0] not in _active:
-            _active[box[0]] = {"expires": box[1], "channel_id": channel.id, "message_id": m.id}
+        if box:
+            address, expires = box
+            if address not in _active:
+                _active[address] = {"expires": expires, "channel_id": channel.id, "message_id": m.id}
+            new_text = box_text(address, expires)
+            if expires > time.time() and m.content != new_text:  # приводим старые сообщения к новому виду
+                try:
+                    await m.edit(content=new_text, view=MailBoxView())
+                except Exception as e:
+                    print(f"⚠️ tempmail: не удалось обновить сообщение ящика: {e}")
     if not has_panel:
         await post_panel(channel)
 
