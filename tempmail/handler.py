@@ -5,6 +5,7 @@
 """
 import asyncio
 import html as htmllib
+import json
 import os
 import random
 import re
@@ -55,23 +56,30 @@ def members(data):
     return data or []
 
 
+USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+
+
 async def api(method, path, token=None, **kw):
-    headers = {"Accept": "application/json"}
+    headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     async with session().request(method, API + path, headers=headers,
                                  timeout=aiohttp.ClientTimeout(total=15), **kw) as r:
         if r.status == 204:
             return None
+        raw = await r.text()
         try:
-            data = await r.json(content_type=None)
+            data = json.loads(raw) if raw else None
         except Exception:
             data = None
         if r.status >= 400:
             detail = ""
             if isinstance(data, dict):
                 detail = data.get("detail") or data.get("message") or ""
-            raise RuntimeError(f"mail.tm {r.status}: {detail}".strip())
+            if not detail:
+                detail = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", raw or "")).strip()[:150]
+            raise RuntimeError(f"{method} {path}: HTTP {r.status} {detail}".strip())
         return data
 
 
