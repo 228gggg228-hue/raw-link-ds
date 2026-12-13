@@ -16,7 +16,8 @@ import time
 import aiohttp
 import discord
 
-API = "https://api.mail.tm"
+API = os.environ.get("MAIL_API", "https://api.mail.tm").rstrip("/")
+SERVICE = API.split("//", 1)[-1].replace("api.", "", 1)   # например mail.tm
 LIFETIME = 7 * 24 * 3600          # срок жизни ящика, секунд
 POLL_SECONDS = 30                  # как часто проверять новые письма
 MAX_ACTIVE = 20                    # максимум одновременных ящиков
@@ -26,7 +27,7 @@ PANEL_PREFIX = "📬 **Временная почта"
 PANEL_TEXT = (
     "📬 **Временная почта на 7 дней**\n"
     "Нажми кнопку: бот создаст ящик с паролем. Письма и коды придут сюда сами.\n"
-    "-# Работает на mail.tm: https://mail.tm"
+    f"-# Работает на {SERVICE}: https://{SERVICE}"
 )
 
 RE_ADDR = re.compile(r"Почта: `([^`]+)`")
@@ -93,7 +94,7 @@ def box_text(address, password, expires):
         f"📧 Почта: `{address}`\n"
         f"🔑 Пароль: `{password}`\n"
         f"⏳ Действует до: <t:{expires}:F> (<t:{expires}:R>)\n"
-        "-# Письма и коды появятся ниже сами. Работает на mail.tm: https://mail.tm"
+        f"-# Письма и коды появятся ниже сами. Работает на {SERVICE}: https://{SERVICE}"
     )
 
 
