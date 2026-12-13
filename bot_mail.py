@@ -6,6 +6,12 @@ import zipfile
 import io
 import asyncio
 
+try:
+    from tempmail import handler as tempmail   # отдельная папка для канала с почтой
+except Exception as e:
+    tempmail = None
+    print(f"⚠️ Модуль tempmail не подключён: {e}")
+
 intents = discord.Intents.default()
 intents.message_content = True
 
@@ -352,6 +358,11 @@ class ClearConfirmView(discord.ui.View):
 @client.event
 async def on_ready():
     print(f'Бот {client.user} запущен и готов к работе!')
+    if tempmail:
+        try:
+            await tempmail.setup(client)
+        except Exception as e:
+            print(f"⚠️ tempmail: ошибка запуска: {e}")
 
 
 def is_fav_channel(channel) -> bool:
@@ -396,6 +407,9 @@ async def on_raw_reaction_add(payload):
 
 @client.event
 async def on_message(message):
+    if tempmail and tempmail.is_mail_channel(message.channel):
+        await tempmail.on_message(message)
+        return
     in_fav = is_fav_channel(message.channel)
     if message.channel.id != MY_CHANNEL_ID and not in_fav: return
     asyncio.create_task(add_delete_reaction(message))
