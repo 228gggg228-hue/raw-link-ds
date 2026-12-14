@@ -217,21 +217,47 @@ async def get_heads(ids):
         return {}
 
 
+def friend_view(nick, username, url):
+    """Кнопки под карточкой: скопировать ник, скопировать юзернейм, открыть профиль."""
+    v = discord.ui.View(timeout=None)
+    if nick:
+        v.add_item(discord.ui.Button(label="Ник", emoji="📋", style=discord.ButtonStyle.secondary,
+                                     custom_id=f"rb:n:{nick}"[:100]))
+    if username:
+        v.add_item(discord.ui.Button(label="Юзер", emoji="📋", style=discord.ButtonStyle.secondary,
+                                     custom_id=f"rb:u:{username}"[:100]))
+    v.add_item(discord.ui.Button(label="Профиль", emoji="🔗", style=discord.ButtonStyle.link, url=url))
+    return v
+
+
+async def on_interaction(interaction):
+    """Нажатие на «Ник» / «Юзер»: бот присылает текст только тебе, его легко скопировать."""
+    if interaction.type != discord.InteractionType.component:
+        return
+    cid = (interaction.data or {}).get("custom_id", "")
+    if not cid.startswith("rb:"):
+        return
+    try:
+        _, kind, text = cid.split(":", 2)
+        await interaction.response.send_message(text, ephemeral=True)
+    except Exception as e:
+        print("roblox: кнопка копирования:", e, flush=True)
+
+
 async def send_friend_card(owner, owner_id, friend_id, added, info, head):
     username, display = info or ("", "")
-    if username and display and display != username:
-        label = f"{display} (@{username})"
-    else:
-        label = username or display or f"id {friend_id}"
+    nick = display or username or f"id {friend_id}"
     url = f"https://www.roblox.com/users/{friend_id}/profile"
-    action = "➕ Появился в друзьях" if added else "➖ Пропал из друзей"
-    e = discord.Embed(description=f"{action} у **{owner}**\n{url}", color=GREEN if added else RED,
+    lines = [f"**Ник:** {nick}"]
+    if username:
+        lines.append(f"**Юзер:** @{username}")
+    lines += ["", "➕ **Появился в друзьях**" if added else "➖ **Пропал из друзей**"]
+    e = discord.Embed(description="\n".join(lines), color=GREEN if added else RED,
                       timestamp=datetime.datetime.now(datetime.timezone.utc))
-    e.set_author(name=label, url=url, icon_url=head)
+    e.set_author(name=nick, url=url, icon_url=head)
     if BUSTS.get(owner_id):
         e.set_thumbnail(url=BUSTS[owner_id])
-    # label отдельной строкой сверху: его можно скопировать
-    await _channel.send(content=label, embed=e, allowed_mentions=NO_MENTIONS)
+    await _channel.send(embed=e, view=friend_view(nick, username, url), allowed_mentions=NO_MENTIONS)
 
 
 async def check_friends(user_id, name, st):
@@ -335,6 +361,7 @@ async def setup(client):
         print("⚠️ roblox: канал не найден (назови его со словом «роблокс» или задай ROBLOX_CHANNEL_ID)")
         return
     _started = True
+    client.add_listener(on_interaction, "on_interaction")
     asyncio.create_task(_run())
     print(f"🎮 roblox запущен в канале #{_channel.name}, аккаунтов: {len(USER_IDS)}")
 
