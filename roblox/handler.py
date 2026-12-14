@@ -31,6 +31,7 @@ _channel = None
 _started = False
 _csrf = {"token": None}
 AVATARS, BUSTS = {}, {}
+_last_err = {"text": None}
 
 
 class HttpError(Exception):
@@ -309,6 +310,13 @@ async def watch():
     await load_avatars()
     last_avatars = time.time()
     names = {u: await get_name(u) for u in USER_IDS}
+    try:
+        await _channel.send("🎮 **Roblox-логгер запущен.**\nСлежу за: " + ", ".join(names.values()) +
+                            ("\nВход по ключу: да (список друзей с никами)" if COOKIE
+                             else "\nВход по ключу: нет (друзья только числом)"),
+                            allowed_mentions=NO_MENTIONS)
+    except Exception as e:
+        print("roblox: не удалось написать в канал (права бота?):", e, flush=True)
     states = {u: dict.fromkeys(("online_since", "game_since", "game_id", "game_name", "game_place"))
               for u in USER_IDS}
     friends = {u: {"friends": None, "count": None, "errors": 0, "disabled": False} for u in USER_IDS}
@@ -321,6 +329,15 @@ async def watch():
                 await check(p, states[p["userId"]], names[p["userId"]])
         except Exception as e:
             print("roblox: ошибка, повторю позже:", e, flush=True)
+            if str(e) != _last_err["text"]:
+                _last_err["text"] = str(e)
+                try:
+                    await _channel.send(f"⚠️ Roblox не отдаёт статус: `{str(e)[:300]}`\nПовторяю каждые {INTERVAL} с.",
+                                        allowed_mentions=NO_MENTIONS)
+                except Exception:
+                    pass
+        else:
+            _last_err["text"] = None
 
         if time.time() - last_avatars >= AVATAR_REFRESH:
             last_avatars = time.time()
@@ -353,17 +370,22 @@ async def setup(client):
     if _started:
         return
     _client = client
-    if not USER_IDS:
-        print("⚠️ roblox: не задана переменная USER_ID, логгер не запущен")
-        return
     _channel = find_channel()
     if _channel is None:
-        print("⚠️ roblox: канал не найден (назови его со словом «роблокс» или задай ROBLOX_CHANNEL_ID)")
+        print("⚠️ roblox: канал не найден (проверь ROBLOX_CHANNEL_ID и права бота)", flush=True)
+        return
+    if not USER_IDS:
+        print("⚠️ roblox: не задана переменная USER_ID", flush=True)
+        try:
+            await _channel.send("⚠️ Roblox-логгер не запущен: в Render → Environment нет переменной `USER_ID` "
+                                "(ID аккаунтов Roblox через запятую).", allowed_mentions=NO_MENTIONS)
+        except Exception as e:
+            print("roblox: не удалось написать в канал:", e, flush=True)
         return
     _started = True
     client.add_listener(on_interaction, "on_interaction")
     asyncio.create_task(_run())
-    print(f"🎮 roblox запущен в канале #{_channel.name}, аккаунтов: {len(USER_IDS)}")
+    print(f"🎮 roblox запущен в канале #{_channel.name}, аккаунтов: {len(USER_IDS)}", flush=True)
 
 
 async def _run():
