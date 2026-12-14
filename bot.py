@@ -54,6 +54,10 @@ def to_raw(link: str) -> str:
     if m:
         return f"https://doitenroi.win/paste/{m.group(1)}/raw"
 
+    m = re.match(r"https?://pastee\.dev/(?:p|r)/([A-Za-z0-9]+)(?:/\d+)?$", clean)
+    if m:
+        return f"https://pastee.dev/r/{m.group(1)}/0"
+
     return link
 
 
@@ -82,7 +86,18 @@ def to_normal(link: str) -> str:
     if m:
         return f"https://doitenroi.win/paste/{m.group(1)}"
 
+    m = re.match(r"https?://pastee\.dev/r/([A-Za-z0-9]+)(?:/\d+)?$", clean)
+    if m:
+        return f"https://pastee.dev/p/{m.group(1)}"
+
     return link
+
+
+def link_name(link: str) -> str:
+    parts = [p for p in to_raw(link).split("?")[0].split("/") if p]
+    if parts and parts[-1] in ("raw", "0") and len(parts) > 3:
+        return parts[-2]
+    return parts[-1] if parts else "file"
 
 
 def wrap_loadstring(link: str) -> str:
@@ -258,7 +273,7 @@ class LinkView(discord.ui.View):
         await interaction.response.defer()
         try:
             content = await fetch_content(to_raw(self.link))
-            filename = to_raw(self.link).split("/")[-1].split("?")[0] or "file.txt"
+            filename = link_name(self.link) or "file.txt"
             if "." not in filename: filename += ".txt"
             with open(filename, "w", encoding="utf-8") as f: f.write(content)
             await interaction.followup.send(file=discord.File(filename))
@@ -270,7 +285,7 @@ class LinkView(discord.ui.View):
         await interaction.response.defer()
         try:
             content = await fetch_content(to_raw(self.link))
-            base = to_raw(self.link).split("/")[-1].split("?")[0] or "file"
+            base = link_name(self.link) or "file"
             filename = f"{base.rsplit('.', 1)[0]}.lua"
             with open(filename, "w", encoding="utf-8") as f: f.write(content)
             await interaction.followup.send(file=discord.File(filename))
@@ -282,7 +297,7 @@ class LinkView(discord.ui.View):
         await interaction.response.defer()
         try:
             content = await fetch_content(to_raw(self.link))
-            filename = to_raw(self.link).split("/")[-1].split("?")[0] or "file.lua"
+            filename = link_name(self.link) or "file.lua"
             paste_link = await upload_to_pastefy(content, filename)
             await interaction.followup.send(paste_link)
         except Exception as e:
@@ -303,9 +318,7 @@ class LinkView(discord.ui.View):
         try:
             content = await asyncio.wait_for(fetch_content(raw_link), timeout=25)
             data = content.encode("utf-8")
-            parts = raw_link.split("?")[0].rstrip("/").split("/")
-            base = parts[-2] if parts[-1] == "raw" and len(parts) > 3 else parts[-1]
-            base = base or "file"
+            base = link_name(raw_link) or "file"
             filename = base.rsplit(".", 1)[0] + ".txt"
         except Exception as e:
             text += f"\n(файл .txt сделать не удалось: `{e}`)"
