@@ -1,0 +1,348 @@
+"""Roblox-логгер внутри бота: следит за аккаунтами и пишет карточки в канал «Роблокс логгер».
+
+Настройки (Render → Environment):
+  USER_ID          ID аккаунтов Roblox через запятую
+  ROBLOSECURITY    ключ запасного аккаунта (по желанию, нужен для списка друзей с никами)
+  ROBLOX_CHANNEL_ID  ID канала (по желанию; иначе бот ищет канал со словом «роблокс» / «roblox» / «логгер»)
+"""
+import asyncio
+import datetime
+import json
+import os
+import time
+
+import aiohttp
+import discord
+
+INTERVAL = 30            # секунды между проверками статуса
+FRIENDS_INTERVAL = 300   # секунды между проверками друзей
+AVATAR_REFRESH = 6 * 3600
+MAX_FRIEND_ERRORS = 3
+
+GREEN, RED, BLUE, GRAY = 0x57F287, 0xED4245, 0x5865F2, 0x747F8D
+NO_MENTIONS = discord.AllowedMentions.none()
+
+CHANNEL_ID = int(os.environ.get("ROBLOX_CHANNEL_ID", "0") or 0)
+USER_IDS = [int(x) for x in os.environ.get("USER_ID", "").split(",") if x.strip().isdigit()]
+COOKIE = (os.environ.get("ROBLOSECURITY") or "").strip().strip('"').strip("'") or None
+
+_client = None
+_channel = None
+_started = False
+_csrf = {"token": None}
+AVATARS, BUSTS = {}, {}
+
+
+class HttpError(Exception):
+    def __init__(self, status, body=""):
+        super().__init__(f"HTTP {status} {body}"[:300])
+        self.status = status
+
+
+async def rget(url, data=None):
+    """Запрос к Roblox (GET, либо POST с json). С ключом, если он задан."""
+    global COOKIE
+    for attempt in range(2):
+        headers = {"User-Agent": "RobloxLogger/1.0"}
+        if COOKIE:
+            headers["Cookie"] = f".ROBLOSECURITY={COOKIE}"
+            if _csrf["token"]:
+                headers["x-csrf-token"] = _csrf["token"]
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as s:
+            async with s.request("POST" if data is not None else "GET", url, json=data, headers=headers) as r:
+                if r.status == 200:
+                    return await r.json(content_type=None)
+                body = (await r.text())[:200].replace("\n", " ")
+                token = r.headers.get("x-csrf-token")
+                if r.status == 403 and token and attempt == 0:
+                    _csrf["token"] = token
+                    continue
+                if r.status == 401 and COOKIE:
+                    print("ROBLOSECURITY недействителен. Работаю без входа.", flush=True)
+                    COOKIE = None
+                    await notify_cookie_lost()
+                    continue
+                raise HttpError(r.status, body)
+
+
+async def notify_cookie_lost():
+    try:
+        await _channel.send(embed=discord.Embed(
+            title="⚠️ Ключ запасного аккаунта не работает",
+            description="Бот продолжает работать без входа: входы и выходы приходят, "
+                        "но список друзей с никами может пропасть.\n\n"
+                        "Получи новый ключ, замени `ROBLOSECURITY` в Render → Environment и перезапусти бота.",
+            color=0xFEE75C), allowed_mentions=NO_MENTIONS)
+    except Exception as e:
+        print("roblox: не удалось отправить предупреждение:", e, flush=True)
+
+
+def duration(start):
+    sec = int(time.time() - start)
+    h, sec = divmod(sec, 3600)
+    m, sec = divmod(sec, 60)
+    return f"{h} ч {m} мин" if h else f"{m} мин {sec} сек"
+
+
+def game_link(name, place_id):
+    if not place_id:
+        return name
+    safe = name.replace("[", "\\[").replace("]", "\\]")
+    return f"[{safe}](https://www.roblox.com/games/{place_id})"
+
+
+def card(name, user_id, lines, color, fields=None):
+    e = discord.Embed(description="\n".join(lines), color=color,
+                      timestamp=datetime.datetime.now(datetime.timezone.utc))
+    e.set_author(name=name, url=f"https://www.roblox.com/users/{user_id}/profile",
+                 icon_url=AVATARS.get(user_id))
+    if BUSTS.get(user_id):
+        e.set_thumbnail(url=BUSTS[user_id])
+    for n, v in (fields or []):
+        e.add_field(name=n, value=v, inline=False)
+    return e
+
+
+async def send(name, user_id, lines, color, fields=None):
+    await _channel.send(embed=card(name, user_id, lines, color, fields), allowed_mentions=NO_MENTIONS)
+
+
+async def load_avatars():
+    ids = ",".join(str(i) for i in USER_IDS)
+    for kind, storage in (("avatar-headshot", AVATARS), ("avatar-bust", BUSTS)):
+        try:
+            data = (await rget(f"https://thumbnails.roblox.com/v1/users/{kind}"
+                               f"?userIds={ids}&size=150x150&format=Png&isCircular=false"))["data"]
+            for it in data:
+                if it.get("imageUrl"):
+                    storage[it["targetId"]] = it["imageUrl"]
+        except Exception as e:
+            print(f"roblox: аватарки ({kind}) не загружены: {e}", flush=True)
+
+
+async def get_name(user_id):
+    try:
+        u = await rget(f"https://users.roblox.com/v1/users/{user_id}")
+        if u.get("displayName") and u["displayName"] != u["name"]:
+            return f"{u['displayName']} (@{u['name']})"
+        return u["name"]
+    except Exception:
+        return str(user_id)
+
+
+async def find_game_name(p):
+    if p.get("lastLocation"):
+        return p["lastLocation"]
+    try:
+        uni = p.get("universeId")
+        place = p.get("rootPlaceId") or p.get("placeId")
+        if not uni and place:
+            uni = (await rget(f"https://apis.roblox.com/universes/v1/places/{place}/universe")).get("universeId")
+        if uni:
+            return (await rget(f"https://games.roblox.com/v1/games?universeIds={uni}"))["data"][0]["name"]
+    except Exception as e:
+        print("roblox: название игры не узнал:", e, flush=True)
+    return None
+
+
+async def check(p, st, name):
+    status = p["userPresenceType"]  # 0 офлайн, 1 в сети, 2 в игре, 3 Studio
+    in_game = status == 2
+    new_id = p.get("universeId")
+    new_place = p.get("rootPlaceId") or p.get("placeId")
+    joining = in_game and (st["game_since"] is None or new_id != st["game_id"])
+    new_name = ((await find_game_name(p)) or "название скрыто") if joining else st["game_name"]
+    if not in_game:
+        new_name = None
+
+    went_online = status != 0 and st["online_since"] is None
+    left_game = st["game_since"] is not None and (not in_game or new_id != st["game_id"])
+    joined_game = in_game and (st["game_since"] is None or left_game)
+    went_offline = status == 0 and st["online_since"] is not None
+
+    uid = p["userId"]
+    if went_online:
+        await send(name, uid, ["🔵 Зашёл в Roblox"], BLUE)
+    if left_game:
+        await send(name, uid, [f"🔴 Вышел из игры. Был в игре: {duration(st['game_since'])}"], RED,
+                   [("Игра", game_link(st["game_name"], st["game_place"]))])
+    if joined_game:
+        await send(name, uid, ["🟢 Зашёл в игру"], GREEN, [("Игра", game_link(new_name, new_place))])
+    if went_offline:
+        await send(name, uid, [f"⚫ Вышел из Roblox. Был в сети: {duration(st['online_since'])}"], GRAY)
+
+    if went_online:
+        st["online_since"] = time.time()
+    if joined_game:
+        st["game_since"], st["game_id"] = time.time(), new_id
+        st["game_name"], st["game_place"] = new_name, new_place
+    elif left_game:
+        st["game_since"] = st["game_id"] = st["game_name"] = st["game_place"] = None
+    if went_offline:
+        st["online_since"] = None
+
+
+async def fetch_friends(user_id, name):
+    if not COOKIE:
+        return None
+    try:
+        data = (await rget(f"https://friends.roblox.com/v1/users/{user_id}/friends"))["data"]
+        return {f["id"]: f["name"] for f in data}
+    except Exception as e:
+        print(f"roblox: список друзей {name} не получен: {e}", flush=True)
+        return None
+
+
+async def get_users(ids):
+    if not ids:
+        return {}
+    try:
+        data = (await rget("https://users.roblox.com/v1/users",
+                           {"userIds": list(ids), "excludeBannedUsers": False}))["data"]
+        return {u["id"]: (u.get("name") or "", u.get("displayName") or "") for u in data}
+    except Exception as e:
+        print("roblox: имена друзей не получены:", e, flush=True)
+        return {}
+
+
+async def get_heads(ids):
+    if not ids:
+        return {}
+    try:
+        data = (await rget("https://thumbnails.roblox.com/v1/users/avatar-headshot"
+                           f"?userIds={','.join(str(i) for i in ids)}&size=150x150&format=Png&isCircular=false"))["data"]
+        return {it["targetId"]: it["imageUrl"] for it in data if it.get("imageUrl")}
+    except Exception as e:
+        print("roblox: аватарки друзей не получены:", e, flush=True)
+        return {}
+
+
+async def send_friend_card(owner, owner_id, friend_id, added, info, head):
+    username, display = info or ("", "")
+    if username and display and display != username:
+        label = f"{display} (@{username})"
+    else:
+        label = username or display or f"id {friend_id}"
+    url = f"https://www.roblox.com/users/{friend_id}/profile"
+    action = "➕ Появился в друзьях" if added else "➖ Пропал из друзей"
+    e = discord.Embed(description=f"{action} у **{owner}**\n{url}", color=GREEN if added else RED,
+                      timestamp=datetime.datetime.now(datetime.timezone.utc))
+    e.set_author(name=label, url=url, icon_url=head)
+    if BUSTS.get(owner_id):
+        e.set_thumbnail(url=BUSTS[owner_id])
+    # label отдельной строкой сверху: его можно скопировать
+    await _channel.send(content=label, embed=e, allowed_mentions=NO_MENTIONS)
+
+
+async def check_friends(user_id, name, st):
+    if st["disabled"]:
+        return
+    friends = await fetch_friends(user_id, name)
+    count = len(friends) if friends is not None else None
+    if count is None:
+        try:
+            count = (await rget(f"https://friends.roblox.com/v1/users/{user_id}/friends/count"))["count"]
+        except Exception as e:
+            st["errors"] += 1
+            print(f"roblox: число друзей {name} не получено: {e}", flush=True)
+            if st["errors"] >= MAX_FRIEND_ERRORS:
+                st["disabled"] = True
+                print(f"roblox: друзья {name} недоступны, проверка отключена.", flush=True)
+            return
+    st["errors"] = 0
+
+    old = st["friends"]
+    if friends is not None and old is not None:
+        added = sorted(friends.keys() - old.keys())
+        removed = sorted(old.keys() - friends.keys())
+        changed = added + removed
+        if changed:
+            infos = await get_users(changed)
+            heads = await get_heads(changed)
+            for fid in changed:
+                info = infos.get(fid)
+                if not (info and info[0]):
+                    info = ((friends.get(fid) or old.get(fid) or ""), (info[1] if info else ""))
+                await send_friend_card(name, user_id, fid, fid in added, info, heads.get(fid))
+    elif st["count"] is not None and count != st["count"]:
+        up = count > st["count"]
+        await send(name, user_id, [f"{'➕' if up else '➖'} Друзей: {st['count']} → {count}"],
+                   GREEN if up else RED)
+    if friends is not None:
+        st["friends"] = friends
+    st["count"] = count
+
+
+async def watch():
+    try:
+        if COOKIE:
+            me = await rget("https://users.roblox.com/v1/users/authenticated")
+            print(f"roblox: вход по ROBLOSECURITY как {me.get('name')} (id {me.get('id')})", flush=True)
+    except Exception as e:
+        print(f"roblox: ключ не принят: {e}", flush=True)
+    await load_avatars()
+    last_avatars = time.time()
+    names = {u: await get_name(u) for u in USER_IDS}
+    states = {u: dict.fromkeys(("online_since", "game_since", "game_id", "game_name", "game_place"))
+              for u in USER_IDS}
+    friends = {u: {"friends": None, "count": None, "errors": 0, "disabled": False} for u in USER_IDS}
+    last_friends = 0
+
+    while True:
+        try:
+            res = await rget("https://presence.roblox.com/v1/presence/users", {"userIds": USER_IDS})
+            for p in res["userPresences"]:
+                await check(p, states[p["userId"]], names[p["userId"]])
+        except Exception as e:
+            print("roblox: ошибка, повторю позже:", e, flush=True)
+
+        if time.time() - last_avatars >= AVATAR_REFRESH:
+            last_avatars = time.time()
+            await load_avatars()
+
+        if time.time() - last_friends >= FRIENDS_INTERVAL:
+            last_friends = time.time()
+            for u in USER_IDS:
+                try:
+                    await check_friends(u, names[u], friends[u])
+                except Exception as e:
+                    print("roblox: ошибка проверки друзей:", e, flush=True)
+
+        await asyncio.sleep(INTERVAL)
+
+
+def find_channel():
+    if CHANNEL_ID:
+        return _client.get_channel(CHANNEL_ID)
+    for g in _client.guilds:
+        for ch in g.text_channels:
+            n = ch.name.lower()
+            if "роблокс" in n or "roblox" in n or "логгер" in n or "logger" in n:
+                return ch
+    return None
+
+
+async def setup(client):
+    global _client, _channel, _started
+    if _started:
+        return
+    _client = client
+    if not USER_IDS:
+        print("⚠️ roblox: не задана переменная USER_ID, логгер не запущен")
+        return
+    _channel = find_channel()
+    if _channel is None:
+        print("⚠️ roblox: канал не найден (назови его со словом «роблокс» или задай ROBLOX_CHANNEL_ID)")
+        return
+    _started = True
+    asyncio.create_task(_run())
+    print(f"🎮 roblox запущен в канале #{_channel.name}, аккаунтов: {len(USER_IDS)}")
+
+
+async def _run():
+    while True:
+        try:
+            await watch()
+        except Exception as e:
+            print("roblox: сбой, перезапуск через 60 с:", e, flush=True)
+            await asyncio.sleep(60)
