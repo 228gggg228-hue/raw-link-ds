@@ -12,6 +12,12 @@ except Exception as e:
     tempmail = None
     print(f"⚠️ Модуль tempmail не подключён: {e}")
 
+try:
+    from roblox import handler as roblox   # отдельная папка: Roblox-логгер
+except Exception as e:
+    roblox = None
+    print(f"⚠️ Модуль roblox не подключён: {e}")
+
 intents = discord.Intents.default()
 intents.message_content = True
 
@@ -376,6 +382,11 @@ async def on_ready():
             await tempmail.setup(client)
         except Exception as e:
             print(f"⚠️ tempmail: ошибка запуска: {e}")
+    if roblox:
+        try:
+            await roblox.setup(client)
+        except Exception as e:
+            print(f"⚠️ roblox: ошибка запуска: {e}")
 
 
 def is_fav_channel(channel) -> bool:
