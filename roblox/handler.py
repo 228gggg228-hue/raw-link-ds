@@ -218,31 +218,33 @@ async def get_heads(ids):
         return {}
 
 
+class CopyButton(discord.ui.DynamicItem[discord.ui.Button], template=r"rb:(?P<k>[nu]):(?P<t>.+)"):
+    """Кнопка «Ник» / «Юзер»: по нажатию бот присылает текст только тебе (его легко скопировать).
+    Текст хранится в самой кнопке, поэтому работает и после перезапуска бота."""
+
+    def __init__(self, kind, text):
+        self.kind, self.text = kind, text
+        super().__init__(discord.ui.Button(
+            label="Ник" if kind == "n" else "Юзер", emoji="📋",
+            style=discord.ButtonStyle.secondary, custom_id=f"rb:{kind}:{text}"[:100]))
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(match["k"], match["t"])
+
+    async def callback(self, interaction):
+        await interaction.response.send_message(self.text, ephemeral=True)
+
+
 def friend_view(nick, username, url):
     """Кнопки под карточкой: скопировать ник, скопировать юзернейм, открыть профиль."""
     v = discord.ui.View(timeout=None)
     if nick:
-        v.add_item(discord.ui.Button(label="Ник", emoji="📋", style=discord.ButtonStyle.secondary,
-                                     custom_id=f"rb:n:{nick}"[:100]))
+        v.add_item(CopyButton("n", nick))
     if username:
-        v.add_item(discord.ui.Button(label="Юзер", emoji="📋", style=discord.ButtonStyle.secondary,
-                                     custom_id=f"rb:u:{username}"[:100]))
+        v.add_item(CopyButton("u", username))
     v.add_item(discord.ui.Button(label="Профиль", emoji="🔗", style=discord.ButtonStyle.link, url=url))
     return v
-
-
-async def on_interaction(interaction):
-    """Нажатие на «Ник» / «Юзер»: бот присылает текст только тебе, его легко скопировать."""
-    if interaction.type != discord.InteractionType.component:
-        return
-    cid = (interaction.data or {}).get("custom_id", "")
-    if not cid.startswith("rb:"):
-        return
-    try:
-        _, kind, text = cid.split(":", 2)
-        await interaction.response.send_message(text, ephemeral=True)
-    except Exception as e:
-        print("roblox: кнопка копирования:", e, flush=True)
 
 
 async def send_friend_card(owner, owner_id, friend_id, added, info, head):
@@ -383,7 +385,10 @@ async def setup(client):
             print("roblox: не удалось написать в канал:", e, flush=True)
         return
     _started = True
-    client.add_listener(on_interaction, "on_interaction")
+    try:
+        client.add_dynamic_items(CopyButton)
+    except Exception as e:
+        print("roblox: кнопки копирования не подключены:", e, flush=True)
     asyncio.create_task(_run())
     print(f"🎮 roblox запущен в канале #{_channel.name}, аккаунтов: {len(USER_IDS)}", flush=True)
 
