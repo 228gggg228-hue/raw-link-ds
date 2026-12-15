@@ -5,6 +5,7 @@ import aiohttp
 import zipfile
 import io
 import asyncio
+import time
 
 try:
     from tempmail import handler as tempmail   # отдельная папка для канала с почтой
@@ -521,21 +522,26 @@ async def on_message(message):
 # НОВЫЙ БЛОК ЗАПУСКА С ЗАЩИТОЙ ОТ 429
 # ==========================================
 async def main():
+    delay = 60
     while True:
+        started = time.time()
         try:
             await client.start(os.environ["DISCORD_BOT_TOKEN"])
         except discord.HTTPException as e:
             if e.status == 429:
-                # Если Discord просит подождать, он говорит сколько именно (retry_after)
-                retry_after = getattr(e, 'retry_after', 60)
-                print(f"⚠️ Discord ограничил запросы (429). Ждем {retry_after} секунд...")
-                await asyncio.sleep(retry_after)
-            else:
-                print(f"⚠️ Ошибка HTTP: {e}")
-                await asyncio.sleep(10)
+                # IP заблокирован Discord (часто у бесплатного Render): чем чаще долбим, тем дольше блок,
+                # поэтому пауза растёт: 1, 2, 4, 8, 16, 30 минут
+                print(f"⚠️ Discord ограничил запросы (429). Ждём {delay} секунд...", flush=True)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 1800)
+                continue
+            print(f"⚠️ Ошибка HTTP: {e}", flush=True)
         except Exception as e:
-            print(f"⚠️ Неизвестная ошибка: {e}")
-            await asyncio.sleep(10)
+            print(f"⚠️ Неизвестная ошибка: {e}", flush=True)
+        if time.time() - started > 300:
+            delay = 60          # бот проработал нормально, обнуляем паузу
+        await asyncio.sleep(10)
+
 
 if __name__ == "__main__":
     try:
