@@ -31,6 +31,7 @@ _started = False
 _csrf = {"token": None}
 AVATARS, BUSTS = {}, {}
 _last_err = {"text": None}
+_friends_task = None
 
 
 class HttpError(Exception):
@@ -39,7 +40,7 @@ class HttpError(Exception):
         self.status = status
 
 
-async def rget(url, data=None):
+async def rget(url, data=None, timeout=15):
     """Запрос к Roblox (GET, либо POST с json). С ключом, если он задан."""
     global COOKIE
     for attempt in range(2):
@@ -48,7 +49,7 @@ async def rget(url, data=None):
             headers["Cookie"] = f".ROBLOSECURITY={COOKIE}"
             if _csrf["token"]:
                 headers["x-csrf-token"] = _csrf["token"]
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as s:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as s:
             async with s.request("POST" if data is not None else "GET", url, json=data, headers=headers) as r:
                 if r.status == 200:
                     return await r.json(content_type=None)
@@ -75,6 +76,11 @@ async def notify_cookie_lost():
             color=0xFEE75C), allowed_mentions=NO_MENTIONS)
     except Exception as e:
         print("roblox: не удалось отправить предупреждение:", e, flush=True)
+
+
+def err_text(e):
+    """Текст ошибки; у таймаута он пустой, поэтому добавляем название."""
+    return f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
 
 
 def duration(start):
@@ -186,10 +192,10 @@ async def fetch_friends(user_id, name):
     if not COOKIE:
         return None
     try:
-        data = (await rget(f"https://friends.roblox.com/v1/users/{user_id}/friends"))["data"]
+        data = (await rget(f"https://friends.roblox.com/v1/users/{user_id}/friends", timeout=30))["data"]
         return {f["id"]: f["name"] for f in data}
     except Exception as e:
-        print(f"roblox: список друзей {name} не получен: {e}", flush=True)
+        print(f"roblox: список друзей {name} не получен: {err_text(e)}", flush=True)
         return None
 
 
@@ -263,19 +269,20 @@ async def send_friend_card(owner, owner_id, friend_id, added, info, head):
 
 
 async def check_friends(user_id, name, st):
-    if st["disabled"]:
+    if time.time() < st.get("pause_until", 0):
         return
     friends = await fetch_friends(user_id, name)
     count = len(friends) if friends is not None else None
     if count is None:
         try:
-            count = (await rget(f"https://friends.roblox.com/v1/users/{user_id}/friends/count"))["count"]
+            count = (await rget(f"https://friends.roblox.com/v1/users/{user_id}/friends/count", timeout=30))["count"]
         except Exception as e:
             st["errors"] += 1
-            print(f"roblox: число друзей {name} не получено: {e}", flush=True)
+            print(f"roblox: число друзей {name} не получено: {err_text(e)}", flush=True)
             if st["errors"] >= MAX_FRIEND_ERRORS:
-                st["disabled"] = True
-                print(f"roblox: друзья {name} недоступны, проверка отключена.", flush=True)
+                st["errors"] = 0
+                st["pause_until"] = time.time() + 600
+                print(f"roblox: друзья {name} недоступны, пауза 10 минут.", flush=True)
             return
     st["errors"] = 0
 
@@ -321,7 +328,21 @@ async def watch():
     states = {u: dict.fromkeys(("online_since", "game_since", "game_id", "game_name", "game_place"))
               for u in USER_IDS}
     friends = {u: {"friends": None, "count": None, "errors": 0, "disabled": False} for u in USER_IDS}
-    last_friends = 0
+    fails = 0
+
+    async def friends_loop():
+        while True:
+            for u in USER_IDS:
+                try:
+                    await check_friends(u, names[u], friends[u])
+                except Exception as e:
+                    print("roblox: ошибка проверки друзей:", err_text(e), flush=True)
+            await asyncio.sleep(FRIENDS_INTERVAL)
+
+    global _friends_task
+    if _friends_task is not None:
+        _friends_task.cancel()      # при перезапуске watch не плодим дубли
+    _friends_task = asyncio.create_task(friends_loop())
 
     while True:
         try:
@@ -329,28 +350,23 @@ async def watch():
             for p in res["userPresences"]:
                 await check(p, states[p["userId"]], names[p["userId"]])
         except Exception as e:
-            print("roblox: ошибка, повторю позже:", e, flush=True)
-            if str(e) != _last_err["text"]:
-                _last_err["text"] = str(e)
+            fails += 1
+            print("roblox: ошибка, повторю позже:", err_text(e), flush=True)
+            # в канал пишем, только если сбой держится (3 проверки подряд), чтобы не шуметь из-за разовых таймаутов
+            if fails >= 3 and err_text(e) != _last_err["text"]:
+                _last_err["text"] = err_text(e)
                 try:
-                    await _channel.send(f"⚠️ Roblox не отдаёт статус: `{str(e)[:300]}`\nПовторяю каждые {INTERVAL} с.",
+                    await _channel.send(f"⚠️ Roblox не отдаёт статус: `{err_text(e)[:300]}`\nПовторяю каждые {INTERVAL} с.",
                                         allowed_mentions=NO_MENTIONS)
                 except Exception:
                     pass
         else:
+            fails = 0
             _last_err["text"] = None
 
         if time.time() - last_avatars >= AVATAR_REFRESH:
             last_avatars = time.time()
             await load_avatars()
-
-        if time.time() - last_friends >= FRIENDS_INTERVAL:
-            last_friends = time.time()
-            for u in USER_IDS:
-                try:
-                    await check_friends(u, names[u], friends[u])
-                except Exception as e:
-                    print("roblox: ошибка проверки друзей:", e, flush=True)
 
         await asyncio.sleep(INTERVAL)
 
