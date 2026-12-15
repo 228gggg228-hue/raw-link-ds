@@ -291,16 +291,15 @@ class MailBoxView(discord.ui.View):
 
     @discord.ui.button(label="Остановить", emoji="🗑️", style=discord.ButtonStyle.danger, custom_id="mail:delete")
     async def delete(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        # один быстрый ответ: сразу заменяем сообщение (без «бот думает» и без запросов к почтовому сервису)
         box = parse_box(interaction.message.content)
         if not box:
-            await interaction.followup.send("Эта почта уже остановлена.", ephemeral=True)
+            await interaction.response.send_message("Эта почта уже остановлена.", ephemeral=True)
             return
         address = box[0]
         _active.pop(address, None)
         _seen.pop(address, None)
-        await interaction.message.edit(content=f"🗑️ Наблюдение за `{address}` остановлено.", view=None)
-        await interaction.followup.send("Готово, больше слежу за этим адресом не буду.", ephemeral=True)
+        await interaction.response.edit_message(content=f"🗑️ Наблюдение за `{address}` остановлено.", view=None)
 
 
 # ---------- подключение к боту ----------
