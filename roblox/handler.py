@@ -188,12 +188,22 @@ async def check(p, st, name):
         st["online_since"] = None
 
 
+_hidden = set()   # аккаунты, у которых список друзей закрыт
+
+
 async def fetch_friends(user_id, name):
-    if not COOKIE:
+    if not COOKIE or user_id in _hidden:
         return None
     try:
         data = (await rget(f"https://friends.roblox.com/v1/users/{user_id}/friends", timeout=30))["data"]
         return {f["id"]: f["name"] for f in data}
+    except HttpError as e:
+        if e.status in (400, 403, 404):
+            _hidden.add(user_id)
+            print(f"roblox: у {name} список друзей закрыт, слежу только за числом друзей", flush=True)
+            return None
+        print(f"roblox: список друзей {name} не получен: {err_text(e)}", flush=True)
+        return None
     except Exception as e:
         print(f"roblox: список друзей {name} не получен: {err_text(e)}", flush=True)
         return None
@@ -333,6 +343,8 @@ async def watch():
     async def friends_loop():
         while True:
             for u in USER_IDS:
+                if states[u]["online_since"] is None:
+                    continue            # аккаунт не в сети: друзей не проверяем, пока не зайдёт
                 try:
                     await check_friends(u, names[u], friends[u])
                 except Exception as e:
@@ -349,6 +361,11 @@ async def watch():
             res = await rget("https://presence.roblox.com/v1/presence/users", {"userIds": USER_IDS})
             for p in res["userPresences"]:
                 await check(p, states[p["userId"]], names[p["userId"]])
+        except discord.HTTPException as e:
+            # Discord ограничил наш IP: не добиваем его запросами, ждём
+            print(f"roblox: Discord отвечает {e.status}, пауза 5 минут", flush=True)
+            await asyncio.sleep(300)
+            continue
         except Exception as e:
             fails += 1
             print("roblox: ошибка, повторю позже:", err_text(e), flush=True)
