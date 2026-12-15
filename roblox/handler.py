@@ -369,6 +369,9 @@ async def watch():
         except Exception as e:
             fails += 1
             print("roblox: ошибка, повторю позже:", err_text(e), flush=True)
+            if fails >= 3:
+                # Roblox молчит: делаем всё более долгие паузы (30 с, 1, 2, 4, 8, 10 мин), чтобы не усугублять
+                await asyncio.sleep(min(30 * 2 ** (fails - 3), 600))
             # в канал пишем, только если сбой держится (3 проверки подряд), чтобы не шуметь из-за разовых таймаутов
             if fails >= 3 and err_text(e) != _last_err["text"]:
                 _last_err["text"] = err_text(e)
