@@ -13,8 +13,8 @@ import time
 import aiohttp
 import discord
 
-INTERVAL = 15            # секунды между проверками статуса
-FRIENDS_INTERVAL = 60    # секунды между проверками друзей
+INTERVAL = 30            # секунды между проверками статуса
+FRIENDS_INTERVAL = 180    # секунды между проверками друзей
 AVATAR_REFRESH = 6 * 3600
 MAX_FRIEND_ERRORS = 3
 
