@@ -7,14 +7,18 @@
 """
 import asyncio
 import datetime
+import json
 import os
 import time
+from email.utils import parsedate_to_datetime
 
 import aiohttp
 import discord
 
-INTERVAL = 60            # секунды между проверками статуса
-FRIENDS_INTERVAL = 300    # секунды между проверками друзей
+INTERVAL = 60            # базовый интервал проверки статуса, секунды
+FRIENDS_INTERVAL = 300   # секунды между проверками друзей
+REQUEST_TIMEOUT = 20
+RATE_LIMIT_FALLBACK = 60  # пауза, если Roblox не прислал Retry-After
 AVATAR_REFRESH = 6 * 3600
 MAX_FRIEND_ERRORS = 3
 
@@ -31,6 +35,9 @@ _started = False
 _csrf = {"token": None}
 AVATARS, BUSTS = {}, {}
 _last_err = {"text": None}
+_session = None
+_request_lock = asyncio.Lock()
+_rate_limited_until = 0.0
 _friends_task = None
 
 
@@ -40,33 +47,77 @@ class HttpError(Exception):
         self.status = status
 
 
-async def rget(url, data=None, timeout=15):
-    """Запрос к Roblox (GET, либо POST с json). С ключом, если он задан."""
-    global COOKIE
-    for attempt in range(2):
-        headers = {"User-Agent": "RobloxLogger/1.0"}
-        if COOKIE:
-            headers["Cookie"] = f".ROBLOSECURITY={COOKIE}"
-            if _csrf["token"]:
-                headers["x-csrf-token"] = _csrf["token"]
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as s:
-            async with s.request("POST" if data is not None else "GET", url, json=data, headers=headers) as r:
+async def _get_session():
+    """Одна общая HTTP-сессия вместо новой сессии на каждый запрос."""
+    global _session
+    if _session is None or _session.closed:
+        timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)
+        connector = aiohttp.TCPConnector(limit=10, ttl_dns_cache=300)
+        _session = aiohttp.ClientSession(timeout=timeout, connector=connector)
+    return _session
+
+
+def _retry_after_seconds(value):
+    """Понимает Retry-After как число секунд или HTTP-date."""
+    if not value:
+        return RATE_LIMIT_FALLBACK
+    try:
+        return max(1.0, float(value))
+    except (TypeError, ValueError):
+        try:
+            dt = parsedate_to_datetime(value)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=datetime.timezone.utc)
+            return max(1.0, (dt - datetime.datetime.now(datetime.timezone.utc)).total_seconds())
+        except Exception:
+            return RATE_LIMIT_FALLBACK
+
+
+async def rget(url, data=None, timeout=None):
+    """Запрос к Roblox. При HTTP 429 включает общую паузу для всех запросов."""
+    global COOKIE, _rate_limited_until
+    async with _request_lock:
+        wait = _rate_limited_until - time.monotonic()
+        if wait > 0:
+            print(f"roblox: действует ограничение запросов, жду {int(wait) + 1} с.", flush=True)
+            await asyncio.sleep(wait)
+
+        for attempt in range(2):
+            headers = {"User-Agent": "RobloxLogger/1.0"}
+            if COOKIE:
+                headers["Cookie"] = f".ROBLOSECURITY={COOKIE}"
+                if _csrf["token"]:
+                    headers["x-csrf-token"] = _csrf["token"]
+            session = await _get_session()
+            extra = {"timeout": aiohttp.ClientTimeout(total=timeout)} if timeout else {}
+            async with session.request("POST" if data is not None else "GET", url,
+                                       json=data, headers=headers, **extra) as r:
                 if r.status == 200:
                     return await r.json(content_type=None)
+
                 body = (await r.text())[:200].replace("\n", " ")
                 token = r.headers.get("x-csrf-token")
                 if r.status == 403 and token and attempt == 0:
                     _csrf["token"] = token
                     continue
+
+                if r.status == 429:
+                    delay = _retry_after_seconds(r.headers.get("Retry-After"))
+                    _rate_limited_until = max(_rate_limited_until, time.monotonic() + delay)
+                    print(f"roblox: HTTP 429; следующий запрос не раньше чем через {int(delay)} с.", flush=True)
+                    raise HttpError(429, f"rate limited; пауза {int(delay)} с. {body}")
+
                 if r.status == 401 and COOKIE:
-                    print("ROBLOSECURITY недействителен. Работаю без входа.", flush=True)
                     COOKIE = None
+                    print("ROBLOSECURITY недействителен (HTTP 401). Продолжаю без входа.", flush=True)
                     await notify_cookie_lost()
                     continue
                 raise HttpError(r.status, body)
 
 
 async def notify_cookie_lost():
+    if _channel is None:
+        return
     try:
         await _channel.send(embed=discord.Embed(
             title="⚠️ Ключ запасного аккаунта не работает",
@@ -201,8 +252,8 @@ async def fetch_friends(user_id, name):
         if e.status in (400, 403, 404):
             _hidden.add(user_id)
             print(f"roblox: у {name} список друзей закрыт, слежу только за числом друзей", flush=True)
-            return None
-        print(f"roblox: список друзей {name} не получен: {err_text(e)}", flush=True)
+        elif e.status != 429:
+            print(f"roblox: список друзей {name} не получен: {err_text(e)}", flush=True)
         return None
     except Exception as e:
         print(f"roblox: список друзей {name} не получен: {err_text(e)}", flush=True)
@@ -281,17 +332,21 @@ async def send_friend_card(owner, owner_id, friend_id, added, info, head):
 async def check_friends(user_id, name, st):
     if time.time() < st.get("pause_until", 0):
         return
+    if _rate_limited_until > time.monotonic():
+        return                      # Roblox просил подождать: друзей пропускаем
     friends = await fetch_friends(user_id, name)
     count = len(friends) if friends is not None else None
     if count is None:
         try:
             count = (await rget(f"https://friends.roblox.com/v1/users/{user_id}/friends/count", timeout=30))["count"]
         except Exception as e:
+            if isinstance(e, HttpError) and e.status == 429:
+                return              # это не ошибка аккаунта, просто лимит
             st["errors"] += 1
             print(f"roblox: число друзей {name} не получено: {err_text(e)}", flush=True)
             if st["errors"] >= MAX_FRIEND_ERRORS:
                 st["errors"] = 0
-                st["pause_until"] = time.time() + 600
+                st["pause_until"] = time.time() + 600     # пауза 10 минут вместо вечного отключения
                 print(f"roblox: друзья {name} недоступны, пауза 10 минут.", flush=True)
             return
     st["errors"] = 0
@@ -324,7 +379,7 @@ async def watch():
             me = await rget("https://users.roblox.com/v1/users/authenticated")
             print(f"roblox: вход по ROBLOSECURITY как {me.get('name')} (id {me.get('id')})", flush=True)
     except Exception as e:
-        print(f"roblox: ключ не принят: {e}", flush=True)
+        print(f"roblox: не удалось проверить ключ (это не значит, что он плохой): {err_text(e)}", flush=True)
     await load_avatars()
     last_avatars = time.time()
     names = {u: await get_name(u) for u in USER_IDS}
@@ -362,24 +417,28 @@ async def watch():
             for p in res["userPresences"]:
                 await check(p, states[p["userId"]], names[p["userId"]])
         except discord.HTTPException as e:
-            # Discord ограничил наш IP: не добиваем его запросами, ждём
+            # Discord ограничил наш IP: не добиваем его запросами
             print(f"roblox: Discord отвечает {e.status}, пауза 5 минут", flush=True)
             await asyncio.sleep(300)
             continue
         except Exception as e:
             fails += 1
+            is429 = isinstance(e, HttpError) and e.status == 429
             print("roblox: ошибка, повторю позже:", err_text(e), flush=True)
-            if fails >= 3:
-                # Roblox молчит: делаем всё более долгие паузы (30 с, 1, 2, 4, 8, 10 мин), чтобы не усугублять
-                await asyncio.sleep(min(30 * 2 ** (fails - 3), 600))
-            # в канал пишем, только если сбой держится (3 проверки подряд), чтобы не шуметь из-за разовых таймаутов
-            if fails >= 3 and err_text(e) != _last_err["text"]:
-                _last_err["text"] = err_text(e)
+            key = "HTTP 429" if is429 else err_text(e)      # один и тот же текст, чтобы не спамить в канал
+            if fails >= 3 and key != _last_err["text"]:
+                _last_err["text"] = key
                 try:
-                    await _channel.send(f"⚠️ Roblox не отдаёт статус: `{err_text(e)[:300]}`\nПовторяю каждые {INTERVAL} с.",
+                    await _channel.send(f"⚠️ Roblox не отдаёт статус: `{key[:300]}`\nПовторяю после паузы.",
                                         allowed_mentions=NO_MENTIONS)
                 except Exception:
                     pass
+            if fails >= 3 and not is429:
+                await asyncio.sleep(min(30 * 2 ** (fails - 3), 600))   # при таймаутах паузы растут
+            if is429:
+                # Не запускаем в этом цикле загрузку аватарок/друзей: это тоже запросы к Roblox.
+                await asyncio.sleep(max(INTERVAL, _rate_limited_until - time.monotonic()))
+                continue
         else:
             fails = 0
             _last_err["text"] = None
@@ -388,7 +447,8 @@ async def watch():
             last_avatars = time.time()
             await load_avatars()
 
-        await asyncio.sleep(INTERVAL)
+        cooldown = max(0.0, _rate_limited_until - time.monotonic())
+        await asyncio.sleep(max(INTERVAL, cooldown))
 
 
 def find_channel():
@@ -429,9 +489,18 @@ async def setup(client):
 
 
 async def _run():
+    global _session
     while True:
         try:
             await watch()
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             print("roblox: сбой, перезапуск через 60 с:", e, flush=True)
             await asyncio.sleep(60)
+        finally:
+            if _friends_task is not None:
+                _friends_task.cancel()
+            if _session is not None and not _session.closed:
+                await _session.close()
+            _session = None
