@@ -1,20 +1,24 @@
 """Roblox-логгер внутри бота: следит за аккаунтами и пишет карточки в канал «Роблокс логгер».
 
 Настройки (Render → Environment):
-  USER_ID          ID аккаунтов Roblox через запятую
-  ROBLOSECURITY    ключ запасного аккаунта (по желанию, нужен для списка друзей с никами)
+  USER_ID            ID аккаунтов Roblox через запятую
+  ROBLOSECURITY      ключ запасного аккаунта (по желанию, нужен для списка друзей с никами)
   ROBLOX_CHANNEL_ID  ID канала (по желанию; иначе бот ищет канал со словом «роблокс» / «roblox» / «логгер»)
-  ROBLOX_PROXY     адрес прокси, например http://user:pass@host:port (по желанию; если Roblox
-                   не отвечает с IP Render)
-  ROBLOX_IPV6      поставь 1, чтобы разрешить IPv6 (по умолчанию только IPv4)
+  ROBLOX_PROXY       HTTP-прокси (по желанию): один или несколько, через запятую, пробел или с новой строки.
+                     Подходят http://user:pass@host:port и host:port:user:pass (как в списке Webshare).
+                     Бот ходит через последний рабочий прокси, при сбое сам берёт следующий,
+                     а самым последним пробует напрямую (с IP Render).
+  ROBLOX_IPV6        поставь 1, чтобы разрешить IPv6 (по умолчанию только IPv4)
 """
 import asyncio
 import datetime
 import json
 import os
+import re
 import socket
 import time
 from email.utils import parsedate_to_datetime
+from urllib.parse import quote, unquote, urlsplit
 
 import aiohttp
 import discord
@@ -22,8 +26,12 @@ import discord
 INTERVAL = 60            # базовый интервал проверки статуса, секунды
 FRIENDS_INTERVAL = 300   # секунды между проверками друзей
 REQUEST_TIMEOUT = 25
-CONNECT_TIMEOUT = 8      # на подключение: если не вышло быстро, лучше повторить
-PRESENCE_RETRIES = 3     # быстрых повторов при таймауте/обрыве, прежде чем считать цикл неудачным
+CONNECT_TIMEOUT = 10     # на подключение: если не вышло быстро, лучше повторить / взять другой маршрут
+PRESENCE_RETRIES = 3     # быстрых повторов при таймауте/обрыве (только когда маршрут один)
+ROUTE_COOLDOWN = 120     # на сколько секунд маршрут «отдыхает» после сбоя соединения
+MAX_ROUTE_TRIES = 3      # сколько разных маршрутов пробуем за один запрос
+KEEPALIVE = 75           # держим соединение открытым между проверками (меньше рукопожатий и трафика)
+PROBE_EVERY = 1800       # диагностику связи при сбоях пишем не чаще, чем раз в 30 минут
 RATE_LIMIT_FALLBACK = 60  # пауза, если Roblox не прислал Retry-After
 AVATAR_REFRESH = 6 * 3600
 MAX_FRIEND_ERRORS = 3
@@ -31,9 +39,32 @@ MAX_FRIEND_ERRORS = 3
 GREEN, RED, BLUE, GRAY = 0x57F287, 0xED4245, 0x5865F2, 0x747F8D
 NO_MENTIONS = discord.AllowedMentions.none()
 
+
+def _normalize_proxy(item):
+    """host:port:user:pass и user:pass@host:port приводим к http://user:pass@host:port."""
+    if item.lower().startswith("https://"):
+        item = "http://" + item[8:]       # aiohttp умеет только http-прокси; до Roblox трафик всё равно шифруется
+    if "://" in item:
+        return item
+    parts = item.split(":")
+    if len(parts) == 4 and parts[1].isdigit():      # host:port:user:pass (пароль может содержать @)
+        host, port, user, password = parts
+        return f"http://{quote(user, safe='')}:{quote(password, safe='')}@{host}:{port}"
+    return "http://" + item
+
+
 CHANNEL_ID = int(os.environ.get("ROBLOX_CHANNEL_ID", "0") or 0)
 USER_IDS = [int(x) for x in os.environ.get("USER_ID", "").split(",") if x.strip().isdigit()]
-PROXY = (os.environ.get("ROBLOX_PROXY") or "").strip() or None
+_raw_proxies = [x for x in re.split(r"[,;\s]+", os.environ.get("ROBLOX_PROXY") or "") if x]
+PROXIES = [p for p in map(_normalize_proxy, _raw_proxies) if p.lower().startswith("http://")]
+if len(PROXIES) != len(_raw_proxies):
+    print("⚠️ roblox: часть адресов в ROBLOX_PROXY пропущена: поддерживаются только http-прокси", flush=True)
+ROUTES = PROXIES + [None]        # None = напрямую, без прокси (всегда последний)
+_PROXY_SECRETS = []              # пароли прокси: прячем их в логах
+for _p in PROXIES:
+    _pw = urlsplit(_p).password
+    if _pw:
+        _PROXY_SECRETS += [_pw, unquote(_pw)]
 ALLOW_IPV6 = os.environ.get("ROBLOX_IPV6", "").strip() in ("1", "true", "yes")
 COOKIE = (os.environ.get("ROBLOSECURITY") or "").strip().strip('"').strip("'") or None
 
@@ -47,6 +78,9 @@ _session = None
 _request_lock = asyncio.Lock()
 _rate_limited_until = 0.0
 _friends_task = None
+_route = {"cur": 0}              # маршрут, который сработал последним
+_route_bad = {}                  # номер маршрута -> до какого момента (monotonic) его не трогаем
+_probe_state = {"last": 0.0, "task": None}
 
 
 class HttpError(Exception):
@@ -55,13 +89,23 @@ class HttpError(Exception):
         self.status = status
 
 
+def err_text(e):
+    """Текст ошибки; у таймаута он пустой, поэтому добавляем название. Пароли прокси и ключ прячем."""
+    text = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+    text = re.sub(r"(://)[^/@\s]+@", r"\1***@", text)
+    for secret in (*_PROXY_SECRETS, COOKIE):
+        if secret and len(secret) >= 4:      # совсем короткие не трогаем, чтобы не испортить текст ошибки
+            text = text.replace(secret, "***")
+    return text
+
+
 async def _get_session():
     """Одна общая HTTP-сессия вместо новой сессии на каждый запрос."""
     global _session
     if _session is None or _session.closed:
         timeout = _make_timeout(REQUEST_TIMEOUT)
         # Только IPv4: на хостингах зависший IPv6-маршрут даёт именно такие «немые» таймауты.
-        connector = aiohttp.TCPConnector(limit=10, ttl_dns_cache=300,
+        connector = aiohttp.TCPConnector(limit=10, ttl_dns_cache=300, keepalive_timeout=KEEPALIVE,
                                          family=0 if ALLOW_IPV6 else socket.AF_INET)
         _session = aiohttp.ClientSession(timeout=timeout, connector=connector)
     return _session
@@ -89,16 +133,61 @@ def _retry_after_seconds(value):
             return RATE_LIMIT_FALLBACK
 
 
+def _label(i):
+    """Название маршрута для лога (без логина и пароля)."""
+    if ROUTES[i] is None:
+        return "напрямую"
+    sp = urlsplit(ROUTES[i])
+    return f"прокси {i + 1}/{len(PROXIES)} ({sp.hostname}:{sp.port})"
+
+
+def _next_route(skip):
+    """Какой маршрут пробовать: сначала последний рабочий, потом остальные по порядку.
+    Маршруты, которые только что подвели, пропускаем, пока есть другие."""
+    now = time.monotonic()
+    order = [_route["cur"]] + [i for i in range(len(ROUTES)) if i != _route["cur"]]
+    left = [i for i in order if i not in skip]
+    for i in left:
+        if _route_bad.get(i, 0) <= now:
+            return i
+    return min(left, key=lambda i: _route_bad.get(i, 0)) if left else None
+
+
+def _route_ok(i):
+    _route_bad.pop(i, None)
+    if _route["cur"] != i:
+        _route["cur"] = i
+        print(f"roblox: маршрут к Roblox: {_label(i)}", flush=True)
+
+
+def _route_fail(i, why, seconds=ROUTE_COOLDOWN):
+    _route_bad[i] = max(_route_bad.get(i, 0), time.monotonic() + seconds)
+    if len(ROUTES) > 1:             # когда маршрут один, то же самое пишет вызывающий код
+        print(f"roblox: {_label(i)} не сработал ({why}), пауза {int(seconds)} с.", flush=True)
+
+
 async def rget(url, data=None, timeout=None):
-    """Запрос к Roblox. При HTTP 429 включает общую паузу для всех запросов."""
+    """Запрос к Roblox. Идёт через рабочий маршрут (прокси или напрямую); если с соединением беда,
+    берёт следующий. При HTTP 429 ставит паузу (общую, если свободных маршрутов не осталось)."""
     global COOKIE, _rate_limited_until
+    method = "POST" if data is not None else "GET"
     async with _request_lock:
         wait = _rate_limited_until - time.monotonic()
         if wait > 0:
             print(f"roblox: действует ограничение запросов, жду {int(wait) + 1} с.", flush=True)
             await asyncio.sleep(wait)
 
-        for attempt in range(2):
+        skip = set()            # маршруты, которые в этом запросе уже пробовали
+        retry_same = None       # маршрут, который надо повторить: новый CSRF-токен, сброшенный ключ, старое соединение
+        csrf_done = stale_done = False
+        last_exc = None
+        while True:
+            route = retry_same if retry_same is not None else _next_route(skip)
+            retry_same = None
+            if route is None or (route not in skip and len(skip) >= MAX_ROUTE_TRIES):
+                break
+            skip.add(route)
+
             headers = {"User-Agent": "RobloxLogger/1.0"}
             if COOKIE:
                 headers["Cookie"] = f".ROBLOSECURITY={COOKIE}"
@@ -106,22 +195,54 @@ async def rget(url, data=None, timeout=None):
                     headers["x-csrf-token"] = _csrf["token"]
             session = await _get_session()
             extra = {"timeout": _make_timeout(timeout)} if timeout else {}
-            if PROXY:
-                extra["proxy"] = PROXY
-            async with session.request("POST" if data is not None else "GET", url,
-                                       json=data, headers=headers, **extra) as r:
+            if ROUTES[route]:
+                extra["proxy"] = ROUTES[route]
+            try:
+                resp = await session.request(method, url, json=data, headers=headers, **extra)
+            except aiohttp.ClientConnectorError as e:
+                # Не смогли подключиться (отказ, нет маршрута, DNS): маршрут не работает.
+                last_exc = e
+                _route_fail(route, err_text(e))
+                continue
+            except (aiohttp.ServerDisconnectedError, aiohttp.ClientOSError) as e:
+                # Чаще всего это старое keep-alive соединение, которое сервер закрыл, пока мы молчали.
+                if not stale_done:
+                    stale_done = True
+                    retry_same = route
+                    continue
+                last_exc = e
+                _route_fail(route, err_text(e))
+                continue
+            except (asyncio.TimeoutError, aiohttp.ClientError) as e:
+                last_exc = e
+                _route_fail(route, err_text(e))
+                continue
+
+            async with resp as r:
+                if r.status != 429:
+                    _route_ok(route)            # ответ пришёл, значит связь по этому маршруту есть
                 if r.status == 200:
                     return await r.json(content_type=None)
 
                 body = (await r.text())[:200].replace("\n", " ")
                 token = r.headers.get("x-csrf-token")
-                if r.status == 403 and token and attempt == 0:
+                if r.status == 403 and token and not csrf_done:
                     _csrf["token"] = token
+                    csrf_done = True
+                    retry_same = route
                     continue
 
                 if r.status == 429:
                     delay = _retry_after_seconds(r.headers.get("Retry-After"))
-                    _rate_limited_until = max(_rate_limited_until, time.monotonic() + delay)
+                    now = time.monotonic()
+                    _route_bad[route] = max(_route_bad.get(route, 0), now + delay)
+                    has_other = len(skip) < MAX_ROUTE_TRIES and any(
+                        i not in skip and _route_bad.get(i, 0) <= now for i in range(len(ROUTES)))
+                    if has_other:
+                        # Лимит у Roblox считается по IP: у другого маршрута он может быть свободен.
+                        print(f"roblox: HTTP 429 ({_label(route)}), пробую другой маршрут", flush=True)
+                        continue
+                    _rate_limited_until = max(_rate_limited_until, now + delay)
                     print(f"roblox: HTTP 429; следующий запрос не раньше чем через {int(delay)} с.", flush=True)
                     raise HttpError(429, f"rate limited; пауза {int(delay)} с. {body}")
 
@@ -129,20 +250,82 @@ async def rget(url, data=None, timeout=None):
                     COOKIE = None
                     print("ROBLOSECURITY недействителен (HTTP 401). Продолжаю без входа.", flush=True)
                     await notify_cookie_lost()
+                    retry_same = route
                     continue
                 raise HttpError(r.status, body)
 
+        raise last_exc if last_exc is not None else HttpError(0, "нет доступных маршрутов")
 
-async def rget_retry(url, data=None, timeout=None, tries=PRESENCE_RETRIES):
-    """rget + несколько быстрых повторов при таймауте/обрыве соединения (но не при HTTP-ошибках)."""
+
+async def rget_retry(url, data=None, timeout=None, tries=None):
+    """rget + быстрые повторы при таймауте/обрыве соединения (но не при HTTP-ошибках).
+    Если маршрутов несколько, rget и так перебирает их сам, поэтому повторов не делаем."""
+    tries = tries or (PRESENCE_RETRIES if len(ROUTES) == 1 else 1)
     for i in range(tries):
         try:
             return await rget(url, data, timeout)
-        except (asyncio.TimeoutError, aiohttp.ClientConnectionError) as e:
+        except (asyncio.TimeoutError, aiohttp.ClientError) as e:
             if i == tries - 1:
                 raise
             print(f"roblox: {err_text(e)} при запросе {url.split('?')[0]}, быстрый повтор {i + 2}/{tries}", flush=True)
             await asyncio.sleep(2 + 3 * i)
+
+
+async def _probe_host(host):
+    """DNS → TCP → TLS до хоста по шагам, чтобы было видно, где именно рвётся связь."""
+    loop = asyncio.get_running_loop()
+    steps = []
+    t0 = time.monotonic()
+    try:
+        infos = await asyncio.wait_for(
+            loop.getaddrinfo(host, 443, family=socket.AF_INET, type=socket.SOCK_STREAM), 5)
+        ip = infos[0][4][0]
+        steps.append(f"DNS ок {time.monotonic() - t0:.1f}с ({ip})")
+    except Exception as e:
+        return f"{host}: DNS {err_text(e)} за {time.monotonic() - t0:.1f}с"
+    for name, kwargs, limit in (("TCP", {}, 5), ("TLS", {"ssl": True, "server_hostname": host}, 8)):
+        t0 = time.monotonic()
+        try:
+            _, writer = await asyncio.wait_for(asyncio.open_connection(ip, 443, **kwargs), limit)
+            writer.close()
+            steps.append(f"{name} ок {time.monotonic() - t0:.1f}с")
+        except Exception as e:
+            steps.append(f"{name} {err_text(e)} за {time.monotonic() - t0:.1f}с")
+            break
+    return f"{host}: " + ", ".join(steps)
+
+
+async def _probe():
+    """Диагностика связи без прокси: DNS/TCP/TLS до Roblox и до Discord (для сравнения),
+    задержка цикла событий и наш внешний IP. Запускается один раз за серию сбоев."""
+    try:
+        t0 = time.monotonic()
+        await asyncio.sleep(0.2)
+        lag = time.monotonic() - t0 - 0.2
+        results = await asyncio.gather(*(_probe_host(h) for h in
+                                         ("presence.roblox.com", "users.roblox.com", "discord.com")))
+        ip = "не узнал"
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8),
+                                             connector=aiohttp.TCPConnector(family=socket.AF_INET)) as s:
+                async with s.get("https://api.ipify.org") as r:
+                    ip = (await r.text()).strip()[:45]
+        except Exception as e:
+            ip = f"не узнал ({err_text(e)})"
+        print("roblox: ДИАГНОСТИКА СВЯЗИ (напрямую, без прокси)", flush=True)
+        print(f"roblox:   наш внешний IP: {ip}", flush=True)
+        print(f"roblox:   задержка цикла: {lag:.2f}с (больше 1с значит, что бот сам тормозит)", flush=True)
+        for line in results:
+            print(f"roblox:   {line}", flush=True)
+    except Exception as e:
+        print("roblox: диагностика не удалась:", err_text(e), flush=True)
+
+
+def _maybe_probe():
+    if time.time() - _probe_state["last"] < PROBE_EVERY:
+        return
+    _probe_state["last"] = time.time()
+    _probe_state["task"] = asyncio.create_task(_probe())
 
 
 async def notify_cookie_lost():
@@ -156,12 +339,7 @@ async def notify_cookie_lost():
                         "Получи новый ключ, замени `ROBLOSECURITY` в Render → Environment и перезапусти бота.",
             color=0xFEE75C), allowed_mentions=NO_MENTIONS)
     except Exception as e:
-        print("roblox: не удалось отправить предупреждение:", e, flush=True)
-
-
-def err_text(e):
-    """Текст ошибки; у таймаута он пустой, поэтому добавляем название."""
-    return f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+        print("roblox: не удалось отправить предупреждение:", err_text(e), flush=True)
 
 
 def duration(start):
@@ -204,7 +382,7 @@ async def load_avatars():
                 if it.get("imageUrl"):
                     storage[it["targetId"]] = it["imageUrl"]
         except Exception as e:
-            print(f"roblox: аватарки ({kind}) не загружены: {e}", flush=True)
+            print(f"roblox: аватарки ({kind}) не загружены: {err_text(e)}", flush=True)
 
 
 async def get_name(user_id):
@@ -228,7 +406,7 @@ async def find_game_name(p):
         if uni:
             return (await rget(f"https://games.roblox.com/v1/games?universeIds={uni}"))["data"][0]["name"]
     except Exception as e:
-        print("roblox: название игры не узнал:", e, flush=True)
+        print("roblox: название игры не узнал:", err_text(e), flush=True)
     return None
 
 
@@ -298,7 +476,7 @@ async def get_users(ids):
                            {"userIds": list(ids), "excludeBannedUsers": False}))["data"]
         return {u["id"]: (u.get("name") or "", u.get("displayName") or "") for u in data}
     except Exception as e:
-        print("roblox: имена друзей не получены:", e, flush=True)
+        print("roblox: имена друзей не получены:", err_text(e), flush=True)
         return {}
 
 
@@ -310,7 +488,7 @@ async def get_heads(ids):
                            f"?userIds={','.join(str(i) for i in ids)}&size=150x150&format=Png&isCircular=false"))["data"]
         return {it["targetId"]: it["imageUrl"] for it in data if it.get("imageUrl")}
     except Exception as e:
-        print("roblox: аватарки друзей не получены:", e, flush=True)
+        print("roblox: аватарки друзей не получены:", err_text(e), flush=True)
         return {}
 
 
@@ -455,6 +633,8 @@ async def watch():
             fails += 1
             is429 = isinstance(e, HttpError) and e.status == 429
             print("roblox: ошибка, повторю позже:", err_text(e), flush=True)
+            if isinstance(e, (asyncio.TimeoutError, aiohttp.ClientError)):
+                _maybe_probe()
             key = "HTTP 429" if is429 else err_text(e)      # один и тот же текст, чтобы не спамить в канал
             if fails >= 3 and key != _last_err["text"]:
                 _last_err["text"] = key
@@ -510,6 +690,10 @@ async def setup(client):
             print("roblox: не удалось написать в канал:", e, flush=True)
         return
     _started = True
+    if PROXIES:
+        print(f"roblox: маршруты к Roblox: {len(PROXIES)} прокси, последним пробую напрямую", flush=True)
+    else:
+        print("roblox: прокси не заданы (ROBLOX_PROXY), иду напрямую с IP Render", flush=True)
     try:
         client.add_dynamic_items(CopyButton)
     except Exception as e:
@@ -526,7 +710,7 @@ async def _run():
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            print("roblox: сбой, перезапуск через 60 с:", e, flush=True)
+            print("roblox: сбой, перезапуск через 60 с:", err_text(e), flush=True)
             await asyncio.sleep(60)
         finally:
             if _friends_task is not None:
