@@ -4,11 +4,15 @@
   USER_ID          ID аккаунтов Roblox через запятую
   ROBLOSECURITY    ключ запасного аккаунта (по желанию, нужен для списка друзей с никами)
   ROBLOX_CHANNEL_ID  ID канала (по желанию; иначе бот ищет канал со словом «роблокс» / «roblox» / «логгер»)
+  ROBLOX_PROXY     адрес прокси, например http://user:pass@host:port (по желанию; если Roblox
+                   не отвечает с IP Render)
+  ROBLOX_IPV6      поставь 1, чтобы разрешить IPv6 (по умолчанию только IPv4)
 """
 import asyncio
 import datetime
 import json
 import os
+import socket
 import time
 from email.utils import parsedate_to_datetime
 
@@ -17,7 +21,9 @@ import discord
 
 INTERVAL = 60            # базовый интервал проверки статуса, секунды
 FRIENDS_INTERVAL = 300   # секунды между проверками друзей
-REQUEST_TIMEOUT = 20
+REQUEST_TIMEOUT = 25
+CONNECT_TIMEOUT = 8      # на подключение: если не вышло быстро, лучше повторить
+PRESENCE_RETRIES = 3     # быстрых повторов при таймауте/обрыве, прежде чем считать цикл неудачным
 RATE_LIMIT_FALLBACK = 60  # пауза, если Roblox не прислал Retry-After
 AVATAR_REFRESH = 6 * 3600
 MAX_FRIEND_ERRORS = 3
@@ -27,6 +33,8 @@ NO_MENTIONS = discord.AllowedMentions.none()
 
 CHANNEL_ID = int(os.environ.get("ROBLOX_CHANNEL_ID", "0") or 0)
 USER_IDS = [int(x) for x in os.environ.get("USER_ID", "").split(",") if x.strip().isdigit()]
+PROXY = (os.environ.get("ROBLOX_PROXY") or "").strip() or None
+ALLOW_IPV6 = os.environ.get("ROBLOX_IPV6", "").strip() in ("1", "true", "yes")
 COOKIE = (os.environ.get("ROBLOSECURITY") or "").strip().strip('"').strip("'") or None
 
 _client = None
@@ -51,10 +59,18 @@ async def _get_session():
     """Одна общая HTTP-сессия вместо новой сессии на каждый запрос."""
     global _session
     if _session is None or _session.closed:
-        timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)
-        connector = aiohttp.TCPConnector(limit=10, ttl_dns_cache=300)
+        timeout = _make_timeout(REQUEST_TIMEOUT)
+        # Только IPv4: на хостингах зависший IPv6-маршрут даёт именно такие «немые» таймауты.
+        connector = aiohttp.TCPConnector(limit=10, ttl_dns_cache=300,
+                                         family=0 if ALLOW_IPV6 else socket.AF_INET)
         _session = aiohttp.ClientSession(timeout=timeout, connector=connector)
     return _session
+
+
+def _make_timeout(total):
+    """Раздельные таймауты: по названию ошибки в логе видно, где завис запрос."""
+    return aiohttp.ClientTimeout(total=total, connect=CONNECT_TIMEOUT, sock_connect=CONNECT_TIMEOUT,
+                                 sock_read=total)
 
 
 def _retry_after_seconds(value):
@@ -89,7 +105,9 @@ async def rget(url, data=None, timeout=None):
                 if _csrf["token"]:
                     headers["x-csrf-token"] = _csrf["token"]
             session = await _get_session()
-            extra = {"timeout": aiohttp.ClientTimeout(total=timeout)} if timeout else {}
+            extra = {"timeout": _make_timeout(timeout)} if timeout else {}
+            if PROXY:
+                extra["proxy"] = PROXY
             async with session.request("POST" if data is not None else "GET", url,
                                        json=data, headers=headers, **extra) as r:
                 if r.status == 200:
@@ -113,6 +131,18 @@ async def rget(url, data=None, timeout=None):
                     await notify_cookie_lost()
                     continue
                 raise HttpError(r.status, body)
+
+
+async def rget_retry(url, data=None, timeout=None, tries=PRESENCE_RETRIES):
+    """rget + несколько быстрых повторов при таймауте/обрыве соединения (но не при HTTP-ошибках)."""
+    for i in range(tries):
+        try:
+            return await rget(url, data, timeout)
+        except (asyncio.TimeoutError, aiohttp.ClientConnectionError) as e:
+            if i == tries - 1:
+                raise
+            print(f"roblox: {err_text(e)} при запросе {url.split('?')[0]}, быстрый повтор {i + 2}/{tries}", flush=True)
+            await asyncio.sleep(2 + 3 * i)
 
 
 async def notify_cookie_lost():
@@ -413,7 +443,7 @@ async def watch():
 
     while True:
         try:
-            res = await rget("https://presence.roblox.com/v1/presence/users", {"userIds": USER_IDS})
+            res = await rget_retry("https://presence.roblox.com/v1/presence/users", {"userIds": USER_IDS})
             for p in res["userPresences"]:
                 await check(p, states[p["userId"]], names[p["userId"]])
         except discord.HTTPException as e:
@@ -434,7 +464,7 @@ async def watch():
                 except Exception:
                     pass
             if fails >= 3 and not is429:
-                await asyncio.sleep(min(30 * 2 ** (fails - 3), 600))   # при таймаутах паузы растут
+                await asyncio.sleep(min(30 * 2 ** (fails - 3), 240))   # при таймаутах паузы растут
             if is429:
                 # Не запускаем в этом цикле загрузку аватарок/друзей: это тоже запросы к Roblox.
                 await asyncio.sleep(max(INTERVAL, _rate_limited_until - time.monotonic()))
