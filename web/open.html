@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<meta name="robots" content="noindex">
+<title>Профиль Roblox</title>
+<style>
+  :root { --bg:#16181d; --card:#1f2229; --text:#eceef2; --muted:#9aa1ad; --line:#2d313b; --accent:#5865f2; --accent-text:#fff; }
+  @media (prefers-color-scheme: light) {
+    :root { --bg:#f4f5f7; --card:#fff; --text:#1b1d22; --muted:#5d6572; --line:#dfe2e8; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
+         padding:16px; background:var(--bg); color:var(--text);
+         font:16px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  main { width:100%; max-width:420px; background:var(--card); border:1px solid var(--line);
+         border-radius:16px; padding:24px 20px; }
+  h1 { margin:0 0 4px; font-size:22px; }
+  .id { margin:0 0 16px; color:var(--muted); font-size:14px; }
+  #status { margin:0 0 20px; }
+  .btn { display:block; width:100%; margin:0 0 10px; padding:14px 16px; border-radius:12px;
+         border:1px solid var(--line); color:var(--text); text-align:center; text-decoration:none;
+         font-weight:600; -webkit-tap-highlight-color:transparent; }
+  .btn.primary { background:var(--accent); border-color:var(--accent); color:var(--accent-text); }
+  .hint { margin:14px 0 0; color:var(--muted); font-size:13px; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Профиль Roblox</h1>
+  <p class="id" id="uid"></p>
+  <p id="status">Открываю приложение Roblox…</p>
+
+  <div id="buttons" hidden>
+    <a class="btn primary" id="app" href="#">Открыть в приложении Roblox</a>
+    <a class="btn" id="app2" href="#">Другой способ открыть в приложении</a>
+    <a class="btn" id="web" href="#">Открыть на сайте</a>
+  </div>
+
+  <p class="hint" id="hint" hidden>Приложение Roblox должно быть установлено на телефоне.
+    Если Discord открыл ссылку во встроенном браузере и ничего не происходит, нажми кнопку ещё раз.</p>
+</main>
+
+<script>
+(function () {
+  var status = document.getElementById("status");
+  var id = (new URLSearchParams(location.search).get("u") || "").trim();
+
+  // ID должен быть числом: так в ссылки не попадёт ничего лишнего
+  if (!/^[0-9]{1,20}$/.test(id)) {
+    status.textContent = "В ссылке нет ID пользователя Roblox.";
+    return;
+  }
+
+  var appUrl  = "roblox://navigation/profile_card?userId=" + id;   // нативный профиль в приложении
+  var app2Url = "roblox://navigation/profile?userId=" + id;        // запасной: профиль-вебвью внутри приложения
+  var webUrl  = "https://www.roblox.com/users/" + id + "/profile";
+
+  document.getElementById("uid").textContent = "ID " + id;
+  document.getElementById("app").href = appUrl;
+  document.getElementById("app2").href = app2Url;
+  document.getElementById("web").href = webUrl;
+  document.getElementById("buttons").hidden = false;
+  document.getElementById("hint").hidden = false;
+
+  // Сразу пробуем открыть приложение; если система не дала сделать это без нажатия, останутся кнопки
+  setTimeout(function () { location.href = appUrl; }, 300);
+  setTimeout(function () {
+    if (!document.hidden) status.textContent = "Если приложение не открылось, нажми кнопку ниже.";
+  }, 2500);
+})();
+</script>
+</body>
+</html>
