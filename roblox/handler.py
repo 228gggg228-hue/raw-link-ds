@@ -26,7 +26,8 @@ import aiohttp
 import discord
 
 INTERVAL = 60            # базовый интервал проверки статуса, секунды
-FRIENDS_INTERVAL = 120   # секунды между проверками друзей
+FRIENDS_INTERVAL = 120   # секунды между проверками числа друзей (запрос крошечный)
+FRIENDS_FULL_EVERY = 1800  # полный список друзей раз в полчаса, даже если число не менялось
 REQUEST_TIMEOUT = 25
 CONNECT_TIMEOUT = 10     # на подключение: если не вышло быстро, лучше повторить / взять другой маршрут
 PRESENCE_RETRIES = 3     # быстрых повторов при таймауте/обрыве (только когда маршрут один)
@@ -578,42 +579,60 @@ async def check_friends(user_id, name, st):
         return
     if _rate_limited_until > time.monotonic():
         return                      # Roblox просил подождать: друзей пропускаем
-    friends = await fetch_friends(user_id, name)
-    count = len(friends) if friends is not None else None
-    if count is None:
-        try:
-            count = (await rget(f"https://friends.roblox.com/v1/users/{user_id}/friends/count", timeout=30))["count"]
-        except Exception as e:
-            if isinstance(e, HttpError) and e.status == 429:
-                return              # это не ошибка аккаунта, просто лимит
-            st["errors"] += 1
-            print(f"roblox: число друзей {name} не получено: {err_text(e)}", flush=True)
-            if st["errors"] >= MAX_FRIEND_ERRORS:
-                st["errors"] = 0
-                st["pause_until"] = time.time() + 600     # пауза 10 минут вместо вечного отключения
-                print(f"roblox: друзья {name} недоступны, пауза 10 минут.", flush=True)
-            return
+    try:
+        # Дёшево: только число друзей. Полный список берём, когда число изменилось (или при первой проверке).
+        count = (await rget(f"https://friends.roblox.com/v1/users/{user_id}/friends/count", timeout=30))["count"]
+    except Exception as e:
+        if isinstance(e, HttpError) and e.status == 429:
+            return              # это не ошибка аккаунта, просто лимит
+        st["errors"] += 1
+        print(f"roblox: число друзей {name} не получено: {err_text(e)}", flush=True)
+        if st["errors"] >= MAX_FRIEND_ERRORS:
+            st["errors"] = 0
+            st["pause_until"] = time.time() + 600     # пауза 10 минут вместо вечного отключения
+            print(f"roblox: друзья {name} недоступны, пауза 10 минут.", flush=True)
+        return
     st["errors"] = 0
 
     old = st["friends"]
-    if friends is not None and old is not None:
-        added = sorted(friends.keys() - old.keys())
-        removed = sorted(old.keys() - friends.keys())
-        changed = added + removed
-        if changed:
-            infos = await get_users(changed)
-            heads = await get_heads(changed)
-            for fid in changed:
-                info = infos.get(fid)
-                if not (info and info[0]):
-                    info = ((friends.get(fid) or old.get(fid) or ""), (info[1] if info else ""))
-                await send_friend_card(name, user_id, fid, fid in added, info, heads.get(fid))
+    want_list = bool(COOKIE) and user_id not in _hidden and (
+        old is None or count != st["count"] or st.get("retry", 0) > 0
+        or time.time() - st.get("full_at", 0.0) > FRIENDS_FULL_EVERY)
+    friends = await fetch_friends(user_id, name) if want_list else None
+    if want_list and friends is None and user_id not in _hidden:
+        return      # список не получился (ошибка или лимит): число не запоминаем, в следующий раз попробуем снова
+
+    if friends is not None:
+        st["full_at"] = time.time()
+        if old is None:
+            print(f"roblox: друзья {name}: {len(friends)}, слежу за изменениями", flush=True)
+        else:
+            added = sorted(friends.keys() - old.keys())
+            removed = sorted(old.keys() - friends.keys())
+            changed = added + removed
+            if changed:
+                st["retry"] = 0
+                print(f"roblox: друзья {name}: добавились {len(added)}, пропали {len(removed)}", flush=True)
+                infos = await get_users(changed)
+                heads = await get_heads(changed)
+                for fid in changed:
+                    info = infos.get(fid)
+                    if not (info and info[0]):
+                        info = ((friends.get(fid) or old.get(fid) or ""), (info[1] if info else ""))
+                    await send_friend_card(name, user_id, fid, fid in added, info, heads.get(fid))
+            elif count != st["count"]:
+                # Число изменилось, а в списке пока то же самое: Roblox мог отдать старый список. Перепроверим.
+                st["retry"] = 3
+            elif st.get("retry", 0) > 0:
+                st["retry"] -= 1
+        st["friends"] = friends
     elif st["count"] is not None and count != st["count"]:
+        # список недоступен (нет ключа или закрыт): сообщаем только число
         up = count > st["count"]
         await send(name, user_id, [f"{'➕' if up else '➖'} Друзей: {st['count']} → {count}"],
                    GREEN if up else RED)
-    if friends is not None:
-        st["friends"] = friends
+    elif st["count"] is None:
+        print(f"roblox: друзья {name}: {count} (только число), слежу за изменениями", flush=True)
     st["count"] = count
 
 
@@ -641,9 +660,7 @@ async def watch():
 
     async def friends_loop():
         while True:
-            for u in USER_IDS:
-                if states[u]["online_since"] is None:
-                    continue            # аккаунт не в сети: друзей не проверяем, пока не зайдёт
+            for u in USER_IDS:          # все аккаунты, в сети они или нет: друзья добавляются и без захода в игру
                 try:
                     await check_friends(u, names[u], friends[u])
                 except Exception as e:
