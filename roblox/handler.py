@@ -9,6 +9,8 @@
                      Бот ходит через последний рабочий прокси, при сбое сам берёт следующий,
                      а самым последним пробует напрямую (с IP Render).
   ROBLOX_IPV6        поставь 1, чтобы разрешить IPv6 (по умолчанию только IPv4)
+  PROFILE_LINK_BASE  адрес сервиса, откуда берётся страница /open/ для ссылок «в приложение»
+                     (по умолчанию Render сам задаёт RENDER_EXTERNAL_URL, ничего вписывать не нужно)
 """
 import asyncio
 import datetime
@@ -66,6 +68,9 @@ for _p in PROXIES:
     if _pw:
         _PROXY_SECRETS += [_pw, unquote(_pw)]
 ALLOW_IPV6 = os.environ.get("ROBLOX_IPV6", "").strip() in ("1", "true", "yes")
+# Дискорд пускает в кнопки только https, поэтому ссылка на профиль друга ведёт на страницу бота /open/,
+# а она уже открывает приложение Roblox (roblox://). Адрес сервиса Render выдаёт сам (RENDER_EXTERNAL_URL).
+APP_LINK_BASE = (os.environ.get("PROFILE_LINK_BASE") or os.environ.get("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
 COOKIE = (os.environ.get("ROBLOSECURITY") or "").strip().strip('"').strip("'") or None
 
 _client = None
@@ -81,6 +86,7 @@ _friends_task = None
 _route = {"cur": 0}              # маршрут, который сработал последним
 _route_bad = {}                  # номер маршрута -> до какого момента (monotonic) его не трогаем
 _probe_state = {"last": 0.0, "task": None}
+_app_page = {"ok": None, "checked": 0.0}     # доступна ли наша страница-переходник /open/
 
 
 class HttpError(Exception):
@@ -356,6 +362,33 @@ def game_link(name, place_id):
     return f"[{safe}](https://www.roblox.com/games/{place_id})"
 
 
+def web_profile_url(user_id):
+    return f"https://www.roblox.com/users/{user_id}/profile"
+
+
+async def app_profile_url(user_id):
+    """Ссылка, которая открывает профиль в приложении Roblox (через страницу-переходник бота).
+    Если страница недоступна, отдаём обычную ссылку на сайт. Доступность проверяем сами и помним результат."""
+    web = web_profile_url(user_id)
+    if not APP_LINK_BASE:
+        return web
+    now = time.monotonic()
+    if _app_page["ok"] is None or (not _app_page["ok"] and now - _app_page["checked"] > 300):
+        _app_page["checked"] = now
+        try:
+            session = await _get_session()       # напрямую и без ключа Roblox: это запрос к нашему же сервису
+            async with session.get(f"{APP_LINK_BASE}/open/?u=1", timeout=_make_timeout(15)) as r:
+                _app_page["ok"] = r.status == 200
+                reason = f"HTTP {r.status}"
+        except Exception as e:
+            _app_page["ok"] = False
+            reason = err_text(e)
+        if not _app_page["ok"]:
+            print(f"roblox: страница {APP_LINK_BASE}/open/ недоступна ({reason}), "
+                  "ссылки на друзей пока ведут на сайт.", flush=True)
+    return f"{APP_LINK_BASE}/open/?u={user_id}" if _app_page["ok"] else web
+
+
 def card(name, user_id, lines, color, fields=None):
     e = discord.Embed(description="\n".join(lines), color=color,
                       timestamp=datetime.datetime.now(datetime.timezone.utc))
@@ -510,21 +543,24 @@ class CopyButton(discord.ui.DynamicItem[discord.ui.Button], template=r"rb:(?P<k>
         await interaction.response.send_message(self.text, ephemeral=True)
 
 
-def friend_view(nick, username, url):
-    """Кнопки под карточкой: скопировать ник, скопировать юзернейм, открыть профиль."""
+def friend_view(nick, username, url, web_url=None):
+    """Кнопки под карточкой: скопировать ник, скопировать юзернейм, открыть профиль (в приложении) и на сайте."""
     v = discord.ui.View(timeout=None)
     if nick:
         v.add_item(CopyButton("n", nick))
     if username:
         v.add_item(CopyButton("u", username))
     v.add_item(discord.ui.Button(label="Профиль", emoji="🔗", style=discord.ButtonStyle.link, url=url))
+    if web_url and web_url != url:        # запасной путь: если страница-переходник не сработала
+        v.add_item(discord.ui.Button(label="Сайт", emoji="🌐", style=discord.ButtonStyle.link, url=web_url))
     return v
 
 
 async def send_friend_card(owner, owner_id, friend_id, added, info, head):
     username, display = info or ("", "")
     nick = display or username or f"id {friend_id}"
-    url = f"https://www.roblox.com/users/{friend_id}/profile"
+    web_url = web_profile_url(friend_id)
+    url = await app_profile_url(friend_id)          # открывает приложение Roblox; запасной вариант: сайт
     lines = [f"**Ник:** {nick}"]
     if username:
         lines.append(f"**Юзер:** @{username}")
@@ -534,7 +570,7 @@ async def send_friend_card(owner, owner_id, friend_id, added, info, head):
     e.set_author(name=nick, url=url, icon_url=head)
     if BUSTS.get(owner_id):
         e.set_thumbnail(url=BUSTS[owner_id])
-    await _channel.send(embed=e, view=friend_view(nick, username, url), allowed_mentions=NO_MENTIONS)
+    await _channel.send(embed=e, view=friend_view(nick, username, url, web_url), allowed_mentions=NO_MENTIONS)
 
 
 async def check_friends(user_id, name, st):
