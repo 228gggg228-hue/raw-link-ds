@@ -3,6 +3,7 @@
 Настройки (Render → Environment):
   USER_ID            ID аккаунтов Roblox через запятую
   ROBLOSECURITY      ключ запасного аккаунта (по желанию, нужен для списка друзей с никами)
+  ROBLOX_WEBHOOK     ссылка вебхука Discord (по желанию): если ключ отключился, сообщения идут через него
   ROBLOX_CHANNEL_ID  ID канала (по желанию; иначе бот ищет канал со словом «роблокс» / «roblox» / «логгер»)
   ROBLOX_PROXY       HTTP-прокси (по желанию): один или несколько, через запятую, пробел или с новой строки.
                      Подходят http://user:pass@host:port и host:port:user:pass (как в списке Webshare).
@@ -74,6 +75,9 @@ ALLOW_IPV6 = os.environ.get("ROBLOX_IPV6", "").strip() in ("1", "true", "yes")
 APP_LINK_BASE = (os.environ.get("PROFILE_LINK_BASE") or os.environ.get("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
 COOKIE = (os.environ.get("ROBLOSECURITY") or "").strip().strip('"').strip("'") or None
 
+WEBHOOK_URL = (os.environ.get("ROBLOX_WEBHOOK") or "").strip() or None
+
+_cookie_lost = False
 _client = None
 _channel = None
 _started = False
@@ -100,7 +104,7 @@ def err_text(e):
     """Текст ошибки; у таймаута он пустой, поэтому добавляем название. Пароли прокси и ключ прячем."""
     text = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
     text = re.sub(r"(://)[^/@\s]+@", r"\1***@", text)
-    for secret in (*_PROXY_SECRETS, COOKIE):
+    for secret in (*_PROXY_SECRETS, COOKIE, WEBHOOK_URL):
         if secret and len(secret) >= 4:      # совсем короткие не трогаем, чтобы не испортить текст ошибки
             text = text.replace(secret, "***")
     return text
@@ -114,7 +118,10 @@ async def _get_session():
         # Только IPv4: на хостингах зависший IPv6-маршрут даёт именно такие «немые» таймауты.
         connector = aiohttp.TCPConnector(limit=10, ttl_dns_cache=300, keepalive_timeout=KEEPALIVE,
                                          family=0 if ALLOW_IPV6 else socket.AF_INET)
-        _session = aiohttp.ClientSession(timeout=timeout, connector=connector)
+        # DummyCookieJar: не запоминаем cookie из ответов Roblox, чтобы после отключения ключа
+        # запросы уходили действительно без входа.
+        _session = aiohttp.ClientSession(timeout=timeout, connector=connector,
+                                         cookie_jar=aiohttp.DummyCookieJar())
     return _session
 
 
@@ -176,7 +183,7 @@ def _route_fail(i, why, seconds=ROUTE_COOLDOWN):
 async def rget(url, data=None, timeout=None):
     """Запрос к Roblox. Идёт через рабочий маршрут (прокси или напрямую); если с соединением беда,
     берёт следующий. При HTTP 429 ставит паузу (общую, если свободных маршрутов не осталось)."""
-    global COOKIE, _rate_limited_until
+    global COOKIE, _rate_limited_until, _cookie_lost
     method = "POST" if data is not None else "GET"
     async with _request_lock:
         wait = _rate_limited_until - time.monotonic()
@@ -255,6 +262,9 @@ async def rget(url, data=None, timeout=None):
 
                 if r.status == 401 and COOKIE:
                     COOKIE = None
+                    _cookie_lost = True
+                    _csrf["token"] = None       # токен был выдан для старого входа
+                    csrf_done = False
                     print("ROBLOSECURITY недействителен (HTTP 401). Продолжаю без входа.", flush=True)
                     await notify_cookie_lost()
                     retry_same = route
@@ -335,16 +345,34 @@ def _maybe_probe():
     _probe_state["task"] = asyncio.create_task(_probe())
 
 
+async def post(content=None, embed=None):
+    """Сообщение в Discord. Пока ключ жив, пишет бот; после отключения ключа идёт через вебхук
+    (если задан ROBLOX_WEBHOOK). Не вышло через вебхук: пишет бот."""
+    kwargs = {"allowed_mentions": NO_MENTIONS}
+    if content is not None:
+        kwargs["content"] = content
+    if embed is not None:
+        kwargs["embed"] = embed
+    if _cookie_lost and WEBHOOK_URL:
+        try:
+            hook = discord.Webhook.from_url(WEBHOOK_URL, session=await _get_session())
+            await hook.send(**kwargs)
+            return
+        except Exception as e:
+            print("roblox: вебхук не сработал, пишу от бота:", err_text(e), flush=True)
+    await _channel.send(**kwargs)
+
+
 async def notify_cookie_lost():
     if _channel is None:
         return
     try:
-        await _channel.send(embed=discord.Embed(
+        await post(embed=discord.Embed(
             title="⚠️ Ключ запасного аккаунта не работает",
             description="Бот продолжает работать без входа: входы и выходы приходят, "
                         "но список друзей с никами может пропасть.\n\n"
                         "Получи новый ключ, замени `ROBLOSECURITY` в Render → Environment и перезапусти бота.",
-            color=0xFEE75C), allowed_mentions=NO_MENTIONS)
+            color=0xFEE75C))
     except Exception as e:
         print("roblox: не удалось отправить предупреждение:", err_text(e), flush=True)
 
@@ -403,7 +431,7 @@ def card(name, user_id, lines, color, fields=None):
 
 
 async def send(name, user_id, lines, color, fields=None):
-    await _channel.send(embed=card(name, user_id, lines, color, fields), allowed_mentions=NO_MENTIONS)
+    await post(embed=card(name, user_id, lines, color, fields))
 
 
 async def load_avatars():
@@ -642,15 +670,15 @@ async def watch():
             me = await rget("https://users.roblox.com/v1/users/authenticated")
             print(f"roblox: вход по ROBLOSECURITY как {me.get('name')} (id {me.get('id')})", flush=True)
     except Exception as e:
-        print(f"roblox: не удалось проверить ключ (это не значит, что он плохой): {err_text(e)}", flush=True)
+        if not _cookie_lost:
+            print(f"roblox: не удалось проверить ключ (это не значит, что он плохой): {err_text(e)}", flush=True)
     await load_avatars()
     last_avatars = time.time()
     names = {u: await get_name(u) for u in USER_IDS}
     try:
-        await _channel.send("🎮 **Roblox-логгер запущен.**\nСлежу за: " + ", ".join(names.values()) +
+        await post("🎮 **Roblox-логгер запущен.**\nСлежу за: " + ", ".join(names.values()) +
                             ("\nВход по ключу: да (список друзей с никами)" if COOKIE
-                             else "\nВход по ключу: нет (друзья только числом)"),
-                            allowed_mentions=NO_MENTIONS)
+                             else "\nВход по ключу: нет (друзья только числом)"))
     except Exception as e:
         print("roblox: не удалось написать в канал (права бота?):", e, flush=True)
     states = {u: dict.fromkeys(("online_since", "game_since", "game_id", "game_name", "game_place"))
@@ -692,8 +720,10 @@ async def watch():
             if fails >= 3 and key != _last_err["text"]:
                 _last_err["text"] = key
                 try:
-                    await _channel.send(f"⚠️ Roblox не отдаёт статус: `{key[:300]}`\nПовторяю после паузы.",
-                                        allowed_mentions=NO_MENTIONS)
+                    hint = ""
+                    if isinstance(e, HttpError) and e.status == 401 and not COOKIE:
+                        hint = "\nБез входа Roblox тоже отказывает: нужен новый `ROBLOSECURITY`."
+                    await post(f"⚠️ Roblox не отдаёт статус: `{key[:300]}`\nПовторяю после паузы.{hint}")
                 except Exception:
                     pass
             if fails >= 3 and not is429:
