@@ -38,6 +38,8 @@ PROBE_EVERY = 1800       # диагностику связи при сбоях �
 RATE_LIMIT_FALLBACK = 60  # пауза, если Roblox не прислал Retry-After
 AVATAR_REFRESH = 6 * 3600
 MAX_FRIEND_ERRORS = 3
+NAME_TRIES = 10          # сколько проверок ждём имя друга, прежде чем прислать карточку без него
+HIDDEN_RECHECK = 3600    # закрытый список друзей перепроверяем раз в час
 
 GREEN, RED, BLUE, GRAY = 0x57F287, 0xED4245, 0x5865F2, 0x747F8D
 NO_MENTIONS = discord.AllowedMentions.none()
@@ -154,6 +156,9 @@ def _next_route(skip):
     now = time.monotonic()
     order = [_route["cur"]] + [i for i in range(len(ROUTES)) if i != _route["cur"]]
     left = [i for i in order if i not in skip]
+    direct = len(ROUTES) - 1        # последнюю попытку отдаём прямому подключению, даже если прокси много
+    if len(skip) == MAX_ROUTE_TRIES - 1 and direct in left and _route_bad.get(direct, 0) <= now:
+        return direct
     for i in left:
         if _route_bad.get(i, 0) <= now:
             return i
@@ -481,18 +486,22 @@ async def check(p, st, name):
         st["online_since"] = None
 
 
-_hidden = set()   # аккаунты, у которых список друзей закрыт
+_hidden = {}   # аккаунт с закрытым списком друзей -> когда проверить снова (monotonic)
+
+
+def _is_hidden(user_id):
+    return _hidden.get(user_id, 0) > time.monotonic()
 
 
 async def fetch_friends(user_id, name):
-    if not COOKIE or user_id in _hidden:
+    if not COOKIE or _is_hidden(user_id):
         return None
     try:
         data = (await rget(f"https://friends.roblox.com/v1/users/{user_id}/friends", timeout=30))["data"]
-        return {f["id"]: f["name"] for f in data}
+        return {f["id"]: f.get("name") or "" for f in data if f["id"] > 0}
     except HttpError as e:
         if e.status in (400, 403, 404):
-            _hidden.add(user_id)
+            _hidden[user_id] = time.monotonic() + HIDDEN_RECHECK
             print(f"roblox: у {name} список друзей закрыт, слежу только за числом друзей", flush=True)
         elif e.status != 429:
             print(f"roblox: список друзей {name} не получен: {err_text(e)}", flush=True)
@@ -503,15 +512,24 @@ async def fetch_friends(user_id, name):
 
 
 async def get_users(ids):
-    if not ids:
-        return {}
-    try:
-        data = (await rget("https://users.roblox.com/v1/users",
-                           {"userIds": list(ids), "excludeBannedUsers": False}))["data"]
-        return {u["id"]: (u.get("name") or "", u.get("displayName") or "") for u in data}
-    except Exception as e:
-        print("roblox: имена друзей не получены:", err_text(e), flush=True)
-        return {}
+    """Имена по ID: сначала одним запросом на всех, кого не получилось, спрашиваем по одному."""
+    ids, out = list(ids), {}
+    for i in range(0, len(ids), 100):
+        try:
+            data = (await rget("https://users.roblox.com/v1/users",
+                               {"userIds": ids[i:i + 100], "excludeBannedUsers": False}))["data"]
+            out.update({u["id"]: (u.get("name") or "", u.get("displayName") or "") for u in data})
+        except Exception as e:
+            print("roblox: имена друзей не получены:", err_text(e), flush=True)
+    for uid in [x for x in ids if not out.get(x, ("",))[0]][:10]:
+        try:
+            u = await rget(f"https://users.roblox.com/v1/users/{uid}")
+            out[uid] = (u.get("name") or "", u.get("displayName") or "")
+        except Exception as e:
+            print(f"roblox: имя друга {uid} не получено: {err_text(e)}", flush=True)
+            if not isinstance(e, HttpError) or e.status == 429:
+                break           # связь или лимит: остальных спросим в следующий раз
+    return out
 
 
 async def get_heads(ids):
@@ -574,6 +592,24 @@ async def send_friend_card(owner, owner_id, friend_id, added, info, head):
     await _channel.send(embed=e, view=friend_view(nick, username, url, web_url), allowed_mentions=NO_MENTIONS)
 
 
+async def send_friend_queue(owner, owner_id, st):
+    """Карточки о друзьях. Пока имя не получено, карточка ждёт следующей проверки."""
+    queue = st["queue"]
+    if not queue or _rate_limited_until > time.monotonic():
+        return
+    ids = list(dict.fromkeys(item["id"] for item in queue))
+    infos = await get_users(ids)
+    heads = await get_heads(ids)
+    for item in list(queue):
+        info = infos.get(item["id"])
+        if not (info and info[0]):
+            item["tries"] += 1
+            if item["tries"] < NAME_TRIES:
+                continue
+        await send_friend_card(owner, owner_id, item["id"], item["added"], info, heads.get(item["id"]))
+        queue.remove(item)          # убираем только после успешной отправки
+
+
 async def check_friends(user_id, name, st):
     if time.time() < st.get("pause_until", 0):
         return
@@ -595,11 +631,11 @@ async def check_friends(user_id, name, st):
     st["errors"] = 0
 
     old = st["friends"]
-    want_list = bool(COOKIE) and user_id not in _hidden and (
+    want_list = bool(COOKIE) and not _is_hidden(user_id) and (
         old is None or count != st["count"] or st.get("retry", 0) > 0
         or time.time() - st.get("full_at", 0.0) > FRIENDS_FULL_EVERY)
     friends = await fetch_friends(user_id, name) if want_list else None
-    if want_list and friends is None and user_id not in _hidden:
+    if want_list and friends is None and not _is_hidden(user_id):
         return      # список не получился (ошибка или лимит): число не запоминаем, в следующий раз попробуем снова
 
     if friends is not None:
@@ -613,13 +649,7 @@ async def check_friends(user_id, name, st):
             if changed:
                 st["retry"] = 0
                 print(f"roblox: друзья {name}: добавились {len(added)}, пропали {len(removed)}", flush=True)
-                infos = await get_users(changed)
-                heads = await get_heads(changed)
-                for fid in changed:
-                    info = infos.get(fid)
-                    if not (info and info[0]):
-                        info = ((friends.get(fid) or old.get(fid) or ""), (info[1] if info else ""))
-                    await send_friend_card(name, user_id, fid, fid in added, info, heads.get(fid))
+                st["queue"] += [{"id": fid, "added": fid in friends, "tries": 0} for fid in changed]
             elif count != st["count"]:
                 # Число изменилось, а в списке пока то же самое: Roblox мог отдать старый список. Перепроверим.
                 st["retry"] = 3
@@ -629,7 +659,11 @@ async def check_friends(user_id, name, st):
     elif st["count"] is not None and count != st["count"]:
         # список недоступен (нет ключа или закрыт): сообщаем только число
         up = count > st["count"]
-        await send(name, user_id, [f"{'➕' if up else '➖'} Друзей: {st['count']} → {count}"],
+        if not COOKIE:
+            why = "Кто именно, не видно: ключ `ROBLOSECURITY` не задан или не работает."
+        else:
+            why = "Кто именно, не видно: Roblox не отдаёт список друзей этого аккаунта."
+        await send(name, user_id, [f"{'➕' if up else '➖'} Друзей: {st['count']} → {count}", why],
                    GREEN if up else RED)
     elif st["count"] is None:
         print(f"roblox: друзья {name}: {count} (только число), слежу за изменениями", flush=True)
@@ -655,7 +689,7 @@ async def watch():
         print("roblox: не удалось написать в канал (права бота?):", e, flush=True)
     states = {u: dict.fromkeys(("online_since", "game_since", "game_id", "game_name", "game_place"))
               for u in USER_IDS}
-    friends = {u: {"friends": None, "count": None, "errors": 0, "disabled": False} for u in USER_IDS}
+    friends = {u: {"friends": None, "count": None, "errors": 0, "disabled": False, "queue": []} for u in USER_IDS}
     fails = 0
 
     async def friends_loop():
@@ -663,6 +697,7 @@ async def watch():
             for u in USER_IDS:          # все аккаунты, в сети они или нет: друзья добавляются и без захода в игру
                 try:
                     await check_friends(u, names[u], friends[u])
+                    await send_friend_queue(names[u], u, friends[u])
                 except Exception as e:
                     print("roblox: ошибка проверки друзей:", err_text(e), flush=True)
             await asyncio.sleep(FRIENDS_INTERVAL)
