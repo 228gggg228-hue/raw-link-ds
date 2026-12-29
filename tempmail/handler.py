@@ -5,7 +5,7 @@
 (адрес и срок), поэтому после перезапуска бота ничего не теряется.
 """
 import asyncio
-import html as htmllib
+import io
 import json
 import os
 import re
@@ -13,6 +13,8 @@ import secrets
 import string
 import time
 from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
+from urllib.parse import urlsplit
 
 import aiohttp
 import discord
@@ -23,12 +25,15 @@ LIFETIME = 30 * 24 * 3600         # сколько бот следит за ящ
 POLL_PAUSE = 5                     # пауза между кругами проверки
 MIN_INTERVAL = 21                  # у сервиса лимит: 1 запрос в 20 секунд с одного IP
 MAX_ACTIVE = 10                    # максимум ящиков одновременно
+PART_LIMIT = 1900                  # длина одного сообщения Discord (максимум 2000)
+MAX_PARTS = 5                      # если письмо длиннее, остальное прикладывается файлом
+SEND_TRIES = 3                     # попыток переслать письмо, если что-то не получилось
 MAIL_CHANNEL_ID = int(os.environ.get("MAIL_CHANNEL_ID", "0") or 0)
 
 PANEL_PREFIX = "📬 **Временная почта"
 PANEL_TEXT = (
     "📬 **Временная почта**\n"
-    "Нажми кнопку: бот выдаст адрес. Коды из писем придут сюда сами (обычно в течение пары минут)."
+    "Нажми кнопку: бот выдаст адрес. Письма целиком, с кодами и ссылками, придут сюда сами (обычно в течение пары минут)."
 )
 
 MONTHS = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа",
@@ -50,6 +55,7 @@ _channel_id = 0
 _session = None
 _active = {}   # адрес -> {"expires", "channel_id", "message_id"}
 _seen = {}     # адрес -> множество id уже показанных писем
+_fails = {}    # id письма -> сколько раз не получилось переслать
 _rl_lock = None
 _last_call = 0.0
 _no_mentions = discord.AllowedMentions.none()
@@ -153,10 +159,117 @@ def parse_box(content):
     return None
 
 
-def strip_html(text):
-    text = re.sub(r"<(script|style).*?</\1>", " ", text or "", flags=re.S | re.I)
-    text = re.sub(r"<[^>]+>", " ", text)
-    return re.sub(r"\s+", " ", htmllib.unescape(text)).strip()
+URL_RE = re.compile(r"(https?://[^\s<>\[\]()\"']+)")
+
+
+def escape_md(text):
+    """Чтобы текст письма не ломал оформление и не прятал ссылки. Сами адреса не трогаем."""
+    parts = URL_RE.split(text)
+    for i in range(0, len(parts), 2):
+        t = re.sub(r"([\\*_`~|\[\]])", r"\\\1", parts[i]).replace("<t:", "<\u200bt:")
+        parts[i] = re.sub(r"(?m)^(\s*)(#|>|-#)", r"\1\\\2", t)
+    return "".join(parts)
+
+
+def tidy(text):
+    text = re.sub(r"[\u200b-\u200f\u00ad\u034f\ufeff]", "", text).replace("\xa0", " ")
+    text = re.sub(r"[ \t\r]+", " ", text)
+    text = re.sub(r" ?\n ?", "\n", text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+class MailHTML(HTMLParser):
+    """HTML письма -> текст для Discord: абзацы сохраняются, ссылки остаются на своих местах."""
+    BLOCK = {"p", "div", "tr", "table", "br", "li", "ul", "ol", "h1", "h2", "h3", "h4", "h5", "h6", "hr"}
+    VOID = {"br", "hr", "img", "meta", "link", "input", "area", "base", "col", "source", "wbr", "embed"}
+    SKIP = {"script", "style", "head", "title"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.out, self.links = [], []
+        self.href, self.label = None, []
+        self.hidden = []             # стек тегов внутри скрытого блока
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if self.hidden:
+            if tag not in self.VOID:
+                self.hidden.append(tag)
+            return
+        style = (attrs.get("style") or "").replace(" ", "").lower()
+        if tag in self.SKIP or ("display:none" in style and tag not in self.VOID):
+            self.hidden.append(tag)
+        elif tag == "a":
+            self.close_link()
+            href = (attrs.get("href") or "").strip()
+            if href.lower().startswith(("http://", "https://")):
+                self.href = href
+        elif tag == "img":
+            if self.href:
+                self.label.append(attrs.get("alt") or "")
+        elif tag in self.BLOCK:
+            (self.label if self.href else self.out).append(" " if self.href else "\n")
+
+    def handle_endtag(self, tag):
+        if self.hidden:
+            if tag in self.hidden:
+                while self.hidden.pop() != tag:
+                    pass
+        elif tag == "a":
+            self.close_link()
+        elif tag in self.BLOCK and not self.href:
+            self.out.append("\n")
+
+    def handle_data(self, data):
+        if not self.hidden:
+            (self.label if self.href else self.out).append(re.sub(r"\s+", " ", data))
+
+    def close_link(self):
+        if not self.href:
+            return
+        url = self.href.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+        url = url.replace("<", "%3C").replace(">", "%3E")
+        label = " ".join("".join(self.label).split()).replace("[", "").replace("]", "")
+        self.href, self.label = None, []
+        # подпись, похожая на адрес, может вести не туда: тогда показываем настоящий адрес
+        if re.search(r"://|www\.|\w\.[a-z]{2,}(/|$)", label, re.I):
+            label = ""
+        host = urlsplit(url).hostname or ""
+        mark = len(self.links)
+        self.links.append(f"[{escape_md(label[:100])}]({url}) ({host})" if label else url)
+        self.out.append(f" \x00{mark}\x00 ")
+
+    def result(self):
+        self.close()
+        self.close_link()
+        text = escape_md(tidy("".join(self.out)))
+        return re.sub("\x00(\\d+)\x00", lambda m: self.links[int(m[1])], text)
+
+
+def html_to_text(html):
+    parser = MailHTML()
+    parser.feed((html or "").replace("\x00", ""))
+    return parser.result()
+
+
+def split_parts(text, limit=PART_LIMIT):
+    """Делит длинный текст на куски по строкам и пробелам, не разрывая ссылки."""
+    parts, cur = [], ""
+    for token in re.findall(r"\[[^\n]*?\]\(https?://[^\s()]*\)|\n|[^\S\n]+|[^\s\[]+|\[", text):
+        if len(cur) + len(token) > limit and cur:
+            cut = cur.rfind("\n")
+            if cut > limit // 2 and token != "\n":
+                parts.append(cur[:cut])
+                cur = cur[cut + 1:]
+            if len(cur) + len(token) > limit:
+                parts.append(cur)
+                cur = ""
+        while len(token) > limit:
+            parts.append(token[:limit])
+            token = token[limit:]
+        cur += token
+    parts.append(cur)
+    return [p.strip() for p in parts if p.strip()]
 
 
 def find_codes(*texts):
@@ -174,27 +287,40 @@ def message_info(detail):
         name, addr = sender.get("name") or "", sender.get("address") or ""
         sender = f"{name} <{addr}>".strip() if name else addr
     body = detail.get("body") or {}
-    text = (body.get("text") or "").strip() if isinstance(body, dict) else str(body).strip()
-    if not text and isinstance(body, dict):
-        text = strip_html(body.get("html") or "")
-    return {"sender": str(sender), "subject": detail.get("subject") or "", "text": text}
+    if not isinstance(body, dict):
+        body = {"text": str(body)}
+    plain = (body.get("text") or "").strip()
+    rich = html_to_text(body.get("html")) if body.get("html") else ""   # в HTML есть ссылки из кнопок
+    return {"sender": str(sender), "subject": detail.get("subject") or "",
+            "text": rich or escape_md(tidy(plain)),
+            "plain": rich or tidy(plain)}
 
 
-def mail_text(address, info):
-    """Одно сообщение: почта, а ниже код (или кусок текста, если кода нет)."""
+def mail_parts(address, info):
+    """Письмо целиком: список сообщений и остаток (если не поместилось)."""
     lines = [f"📧 Почта: `{address}`"]
-    codes = find_codes(info["subject"], info["text"])
+    clean = re.sub(r"\[[^\n]*?\]\(https?://[^\s)]*\)|https?://\S+", " ", info["plain"])
+    codes = find_codes(info["subject"], clean)
     if codes:
         label = "Код" if len(codes) == 1 else "Коды"
         lines.append(f"🔑 {label}: " + ", ".join(f"`{c}`" for c in codes))
-    else:
-        snippet = (info["text"] or "(пустое письмо)")[:500].replace("\n", " ")
-        lines.append(f"📝 Кода не нашёл. Текст письма: {snippet}")
     meta = " · ".join(x for x in (f"От: {info['sender']}" if info["sender"] else "",
                                   f"Тема: {info['subject']}" if info["subject"] else "") if x)
     if meta:
-        lines.append(f"-# {meta[:200]}")
-    return "\n".join(lines)
+        lines.append(f"-# {escape_md(' '.join(meta.split())[:200])}")
+    parts = split_parts("\n".join(lines) + "\n\n" + (info["text"] or "(пустое письмо)"))
+    return parts[:MAX_PARTS], "\n".join(parts[MAX_PARTS:])
+
+
+async def send_mail(send, address, info, ephemeral=False, **first):
+    """Отправляет письмо через send(); first — параметры только для первого сообщения."""
+    private = {"ephemeral": True} if ephemeral else {}
+    parts, rest = mail_parts(address, info)
+    for i, part in enumerate(parts):
+        await send(content=part, suppress_embeds=True, allowed_mentions=_no_mentions, **private, **(first if i == 0 else {}))
+    if rest:
+        await send(content="-# Письмо длинное, продолжение в файле.",
+                   file=discord.File(io.BytesIO(rest.encode("utf-8")), filename="letter.txt"), **private)
 
 
 # ---------- наблюдение за ящиками ----------
@@ -213,8 +339,7 @@ async def post_new_mail(address, info, detail):
     ch = _client.get_channel(info["channel_id"]) or await _client.fetch_channel(info["channel_id"])
     ref = discord.MessageReference(message_id=info["message_id"], channel_id=info["channel_id"],
                                    fail_if_not_exists=False)
-    await ch.send(content=mail_text(address, message_info(detail)), reference=ref,
-                  suppress_embeds=True, allowed_mentions=_no_mentions)
+    await send_mail(ch.send, address, message_info(detail), reference=ref)
 
 
 async def poll_once():
@@ -230,8 +355,15 @@ async def poll_once():
             for m in reversed(msgs):          # от старых к новым
                 if m["id"] in _seen[address]:
                     continue
-                _seen[address].add(m["id"])
-                await post_new_mail(address, info, await get_message(address, m["id"]))
+                try:
+                    await post_new_mail(address, info, await get_message(address, m["id"]))
+                except Exception:
+                    _fails[m["id"]] = _fails.get(m["id"], 0) + 1
+                    if _fails[m["id"]] < SEND_TRIES:
+                        raise               # попробуем ещё раз на следующем круге
+                    print(f"⚠️ tempmail: письмо {m['id']} не переслано после {SEND_TRIES} попыток")
+                _fails.pop(m["id"], None)
+                _seen.setdefault(address, set()).add(m["id"])
         except Exception as e:
             print(f"⚠️ tempmail: ошибка проверки {address}: {e}")
 
@@ -282,12 +414,14 @@ class MailBoxView(discord.ui.View):
             if not msgs:
                 await interaction.followup.send("Писем пока нет.", ephemeral=True)
                 return
-            texts = [mail_text(address, message_info(await get_message(address, m["id"]))) for m in msgs[:2]]
+            for m in msgs[:2]:
+                detail = await get_message(address, m["id"])
+                await send_mail(interaction.followup.send, address, message_info(detail), ephemeral=True)
         except Exception as e:
             await interaction.followup.send(f"❌ Не удалось проверить: `{e}`", ephemeral=True)
             return
-        more = f"\n-# Всего писем: {len(msgs)}, показаны последние {len(texts)}." if len(msgs) > len(texts) else ""
-        await interaction.followup.send("\n\n".join(texts) + more, ephemeral=True)
+        if len(msgs) > 2:
+            await interaction.followup.send(f"-# Всего писем: {len(msgs)}, показаны последние 2.", ephemeral=True)
 
     @discord.ui.button(label="Остановить", emoji="🗑️", style=discord.ButtonStyle.danger, custom_id="mail:delete")
     async def delete(self, interaction: discord.Interaction, button: discord.ui.Button):
