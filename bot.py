@@ -24,6 +24,41 @@ intents.message_content = True
 
 client = discord.Client(intents=intents)
 
+# ==========================================
+# ПАУЗА, КОГДА DISCORD БЛОКИРУЕТ IP (429, Cloudflare 1015)
+# ==========================================
+# Действует на вход, сообщения и реакции. Пока идёт пауза, запросы ждут своей очереди,
+# а не стучатся в Discord снова. Паузы растут: 5, 10, 20, 30 минут.
+BLOCK = {"until": 0.0, "pause": 300}
+_discord_request = discord.http.HTTPClient.request
+
+
+async def guarded_request(self, route, **kwargs):
+    while True:
+        wait = BLOCK["until"] - time.monotonic()
+        if wait > 0:
+            await asyncio.sleep(wait)
+            continue
+        try:
+            result = await _discord_request(self, route, **kwargs)
+        except discord.HTTPException as e:
+            if e.status != 429:
+                raise
+            now = time.monotonic()
+            if now >= BLOCK["until"]:      # несколько запросов могли получить отказ разом: считаем один раз
+                BLOCK["until"] = now + BLOCK["pause"]
+                print(f"⚠️ Discord заблокировал IP сервера (429). Пауза {BLOCK['pause'] // 60} мин.", flush=True)
+                BLOCK["pause"] = min(BLOCK["pause"] * 2, 1800)
+            if kwargs.get("files") or kwargs.get("form"):
+                # запрос с файлом повторить нельзя: отдаём короткую ошибку вместо HTML-страницы
+                raise discord.HTTPException(e.response, "Discord временно заблокировал IP сервера") from None
+            continue
+        BLOCK["pause"] = 300
+        return result
+
+
+discord.http.HTTPClient.request = guarded_request
+
 MY_CHANNEL_ID = 1558758327377338460
 GIF_URL = "https://i.imgur.com/iZuWJ2h.gif"
 FILE_GIF_URL = "https://i.imgur.com/O7diHFX.gif"
