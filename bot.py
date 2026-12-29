@@ -24,40 +24,6 @@ intents.message_content = True
 
 client = discord.Client(intents=intents)
 
-# ==========================================
-# ПАУЗА, КОГДА DISCORD БЛОКИРУЕТ IP (429, Cloudflare 1015)
-# ==========================================
-# Действует на вход, сообщения и реакции. Пока идёт пауза, запросы ждут своей очереди,
-# а не стучатся в Discord снова. Паузы растут: 5, 10, 20, 30 минут.
-BLOCK = {"until": 0.0, "pause": 300}
-_discord_request = discord.http.HTTPClient.request
-
-
-async def guarded_request(self, route, **kwargs):
-    while True:
-        wait = BLOCK["until"] - time.monotonic()
-        if wait > 0:
-            await asyncio.sleep(wait)
-            continue
-        try:
-            result = await _discord_request(self, route, **kwargs)
-        except discord.HTTPException as e:
-            if e.status != 429:
-                raise
-            now = time.monotonic()
-            if now >= BLOCK["until"]:      # несколько запросов могли получить отказ разом: считаем один раз
-                BLOCK["until"] = now + BLOCK["pause"]
-                print(f"⚠️ Discord заблокировал IP сервера (429). Пауза {BLOCK['pause'] // 60} мин.", flush=True)
-                BLOCK["pause"] = min(BLOCK["pause"] * 2, 1800)
-            if kwargs.get("files") or kwargs.get("form"):
-                # запрос с файлом повторить нельзя: отдаём короткую ошибку вместо HTML-страницы
-                raise discord.HTTPException(e.response, "Discord временно заблокировал IP сервера") from None
-            continue
-        BLOCK["pause"] = 300
-        return result
-
-
-discord.http.HTTPClient.request = guarded_request
 
 MY_CHANNEL_ID = 1558758327377338460
 GIF_URL = "https://i.imgur.com/iZuWJ2h.gif"
@@ -474,7 +440,7 @@ async def on_message(message):
     if message.channel.id != MY_CHANNEL_ID and not in_fav: return
     asyncio.create_task(add_delete_reaction(message))
     if in_fav: return  # в избранных только реакция, команды и кнопки не работают
-    if message.author == client.user: return
+    if message.author.bot: return
 
     if message.content.strip().lower() in ("!clear", "!очистить"):
         if message.guild is None: return
@@ -553,32 +519,58 @@ async def on_message(message):
         await message.reply("Что сделать с этой ссылкой?", view=view, embed=embed)
 
 
-# ==========================================
-# НОВЫЙ БЛОК ЗАПУСКА С ЗАЩИТОЙ ОТ 429
-# ==========================================
-async def main():
-    delay = 60
-    while True:
-        started = time.time()
+# Повторяем только подключение. Обычные запросы обрабатывает discord.py.
+def retry_delay(error, fallback):
+    import math
+    from email.utils import parsedate_to_datetime
+    headers = getattr(getattr(error, 'response', None), 'headers', {}) or {}
+    value = headers.get('Retry-After', getattr(error, 'retry_after', None))
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError, OverflowError):
         try:
-            await client.start(os.environ["DISCORD_BOT_TOKEN"])
-        except discord.HTTPException as e:
-            if e.status == 429:
-                # IP заблокирован Discord (часто у бесплатного Render): чем чаще долбим, тем дольше блок,
-                # поэтому пауза растёт: 1, 2, 4, 8, 16, 30 минут
-                print(f"⚠️ Discord ограничил запросы (429). Ждём {delay} секунд...", flush=True)
-                await asyncio.sleep(delay)
-                delay = min(delay * 2, 1800)
-                continue
-            print(f"⚠️ Ошибка HTTP: {e}", flush=True)
-        except Exception as e:
-            print(f"⚠️ Неизвестная ошибка: {e}", flush=True)
-        if time.time() - started > 300:
-            delay = 60          # бот проработал нормально, обнуляем паузу
-        await asyncio.sleep(10)
+            seconds = parsedate_to_datetime(str(value)).timestamp() - time.time()
+        except (TypeError, ValueError, OverflowError, OSError):
+            return fallback
+    if not math.isfinite(seconds) or seconds < 0:
+        return fallback
+    return max(5, math.ceil(seconds) + 1)
 
 
-if __name__ == "__main__":
+async def main():
+    token = os.getenv('DISCORD_BOT_TOKEN', '').strip()
+    if not token:
+        print('Не задан DISCORD_BOT_TOKEN.', flush=True)
+        return
+    fallback = 300
+    while True:
+        started = time.monotonic()
+        try:
+            async with client:
+                await client.start(token, reconnect=True)
+            return
+        except (discord.LoginFailure, discord.PrivilegedIntentsRequired) as exc:
+            print(f'Запуск остановлен: {type(exc).__name__}. Проверьте токен и разрешения бота.', flush=True)
+            return
+        except (discord.HTTPException, discord.RateLimited) as exc:
+            status = getattr(exc, 'status', 429)
+            if status != 429 and not 500 <= status < 600:
+                print(f'Запуск остановлен: HTTP {status}.', flush=True)
+                return
+            if time.monotonic() - started > 3600:
+                fallback = 300
+            delay = retry_delay(exc, fallback)
+            fallback = min(3600, fallback * 2)
+            reason = f'HTTP {status}'
+        except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as exc:
+            delay = 60
+            reason = type(exc).__name__
+        print(f'Подключение: {reason}. Повтор через {delay} с.', flush=True)
+        await asyncio.sleep(delay)
+        client.clear()
+
+
+if __name__ == '__main__':
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
